@@ -194,7 +194,10 @@ pub fn icon(fonts: &mut Fonts, p: &Pool, now: Time, initial: bool, size: u32) ->
         .iter()
         .filter(|_| p.key == "meshy")
         .find_map(|w| w.credit_balance(now));
-    let unlimited = p.windows.iter().any(|w| w.unlimited && w.known(now));
+    let unlimited = p
+        .windows
+        .iter()
+        .any(|w| !w.extra() && w.unlimited && w.known(now));
     let color = if initial {
         UNKNOWN
     } else if credit_balance.is_some() {

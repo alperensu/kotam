@@ -23,6 +23,10 @@ pub struct Tray {
 }
 impl Tray {
     fn image(size: u32, rgba: &[u8], logo: bool) -> Result<HICON> {
+        anyhow::ensure!(
+            (1..=64).contains(&size) && rgba.len() == size as usize * size as usize * 4,
+            "Invalid tray image dimensions"
+        );
         unsafe {
             if logo {
                 let handle = LoadImageW(

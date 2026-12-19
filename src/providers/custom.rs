@@ -27,7 +27,7 @@ impl Provider for Custom {
             .and_then(|exe| {
                 let args: Vec<_> = self.config.komut[1..].iter().map(String::as_str).collect();
                 let names = secret_env_names();
-                let env: Vec<_> = names.iter().map(|n| (n.as_str(), None)).collect();
+                let env: Vec<_> = names.iter().map(|n| (n.as_os_str(), None)).collect();
                 io.run(&exe, &args, &env, Duration::from_secs(30))
             })
             .and_then(|text| parse(self.key(), &text, now));
@@ -53,17 +53,26 @@ fn parse(key: &str, text: &str, now: Time) -> Result<Vec<Pool>, Error> {
     let mut map: serde_json::Map<String, Value> = if object.contains_key("windows") {
         serde_json::Map::from_iter([(key.to_owned(), value)])
     } else {
-        object
+        let mut map = serde_json::Map::new();
+        for (k, v) in object
             .iter()
             .filter(|(k, v)| !k.trim().is_empty() && !k.starts_with('_') && v["windows"].is_array())
             .take(CUSTOM_LIMIT)
-            .map(|(k, v)| {
-                (
-                    format!("ozel:{}:havuz:{}", key_component(key), key_component(k)),
-                    v.clone(),
-                )
-            })
-            .collect()
+        {
+            let base = format!(
+                "ozel:{}:havuz:{}",
+                key_component(key),
+                key_component(&bounded_name(k))
+            );
+            let mut key = base.clone();
+            let mut count = 2;
+            while map.contains_key(&key) {
+                key = format!("{base}:{count}");
+                count += 1;
+            }
+            map.insert(key, v.clone());
+        }
+        map
     };
     if map.is_empty() {
         return Err(Error::Invalid);
@@ -164,6 +173,24 @@ mod tests {
         let nested = serde_json::json!({"a": json}).to_string();
         let pools = parse("example", &nested, now).unwrap();
         assert_eq!(pools[0].windows.len(), 10);
+    }
+    #[test]
+    fn custom_names_are_bounded_and_collisions_preserved() {
+        let long = "ü".repeat(100);
+        let c = Config {
+            ozel: vec![CustomConfig {
+                ad: long.clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let keys = custom_keys(&c);
+        assert_eq!(keys[0].1.chars().count(), 80);
+        let map = serde_json::json!({format!("{long}a"): {"windows":[]}, format!("{long}b"): {"windows":[]}});
+        let pools = parse("Demo", &map.to_string(), chrono::Utc::now()).unwrap();
+        assert_eq!(pools.len(), 2);
+        assert_eq!(pools[0].key, format!("ozel:Demo:havuz:{}", "ü".repeat(80)));
+        assert_eq!(pools[1].key, format!("{}:2", pools[0].key));
     }
     #[test]
     fn both_schemas_and_invalid() {

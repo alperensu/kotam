@@ -3,6 +3,24 @@ pub struct Copilot {
     pub paths: Option<OsString>,
     pub user: Option<String>,
 }
+fn gh_env(names: &[OsString]) -> Vec<(&std::ffi::OsStr, Option<&str>)> {
+    let mut env: Vec<_> = [
+        "GH_HOST",
+        "GH_ENTERPRISE_TOKEN",
+        "GITHUB_ENTERPRISE_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+    ]
+    .into_iter()
+    .map(|n| (std::ffi::OsStr::new(n), None))
+    .collect();
+    for name in names {
+        if !env.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
+            env.push((name.as_os_str(), None));
+        }
+    }
+    env
+}
 impl Copilot {
     fn program(&self) -> Option<PathBuf> {
         full_program("gh", self.paths.clone())
@@ -11,13 +29,8 @@ impl Copilot {
         let exe = self.program().ok_or(Error::Process)?;
         let timeout = Duration::from_secs(20);
         let start = std::time::Instant::now();
-        let mut env = vec![
-            ("GH_HOST", None),
-            ("GH_ENTERPRISE_TOKEN", None),
-            ("GITHUB_ENTERPRISE_TOKEN", None),
-            ("GITHUB_TOKEN", None),
-            ("GH_TOKEN", None),
-        ];
+        let names = secret_env_names();
+        let mut env = gh_env(&names);
         let token = if let Some(user) = self.user.as_deref().filter(|s| !s.is_empty()) {
             let token = io.run(
                 &exe,
@@ -108,6 +121,31 @@ fn parse(data: &Value, now: Time) -> Pool {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gh_filters_other_secrets_and_preserves_token_slot() {
+        let names = [
+            "gh_token",
+            "OPENAI_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "TOKEN",
+        ]
+        .map(OsString::from);
+        let env = gh_env(&names);
+        assert_eq!(
+            env.iter()
+                .filter(|(key, _)| key.eq_ignore_ascii_case("GH_TOKEN"))
+                .count(),
+            1
+        );
+        assert_eq!(env[4], (std::ffi::OsStr::new("GH_TOKEN"), None));
+        for name in &names {
+            assert!(
+                env.iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case(name) && v.is_none())
+            );
+        }
+    }
+
     use super::super::fixtures::{Fake, Reply, programs};
     use super::*;
     #[test]

@@ -6,7 +6,11 @@ use windows::{
             CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, POINT,
         },
         Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint},
-        System::{Registry::*, Threading::CreateMutexW},
+        System::{
+            Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
+            Registry::*,
+            Threading::CreateMutexW,
+        },
         UI::{
             HiDpi::{GetDpiForMonitor, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI},
             Shell::ShellExecuteW,
@@ -128,6 +132,7 @@ pub fn set_autostart(on: bool) -> Result<()> {
 pub fn open_path(path: &Path) {
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     unsafe {
+        let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
         let _ = ShellExecuteW(
             None,
             w!("open"),
@@ -136,6 +141,9 @@ pub fn open_path(path: &Path) {
             None,
             SW_SHOWNORMAL,
         );
+        if initialized {
+            CoUninitialize();
+        }
     }
 }
 pub fn icon_size(point: Option<POINT>) -> u32 {

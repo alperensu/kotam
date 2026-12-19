@@ -404,7 +404,7 @@ pub fn tooltip(pool: &Pool, now: Time, initial: bool) -> String {
     let mut s = crate::model::short_name(&pool.key).to_owned();
     if initial {
         s.push_str(" · …");
-    } else if pool.windows.is_empty() {
+    } else if pool.windows.iter().all(Window::extra) {
         s.push_str(&format!(" · {}", t("unknown")));
     }
     // Claude's "extra usage" is a pay-as-you-go balance, not a quota window;

@@ -16,7 +16,7 @@ The widget appears directly beside the notification area of the primary Windows 
 
 ![Kotam taskbar widget (synthetic example data)](docs/taskbar.png)
 
-Enable or disable the widget and select subscriptions from the Kotam menu. The default is up to three detected subscriptions. If the taskbar widget cannot be created, quota icons appear in the tray. One Kotam logo icon provides access to the menu and Exit.
+Enable or disable the widget and select subscriptions from the Kotam menu. The default is up to three detected subscriptions. If the taskbar widget cannot be created, quota icons appear in the tray. One Kotam logo icon provides access to the menu and Exit. The widget supports the primary monitor only. When many applications are open, it may switch to compact rings or hide to leave room for taskbar buttons. Set `gorev_cubugu = false` to disable it. Existing users can clear `tepside = []` to avoid duplicate quota icons while the widget is enabled.
 
 To render the widget from synthetic JSON without connecting to the taskbar:
 
@@ -54,11 +54,13 @@ cargo build --release
 
 There is no telemetry or account service. Usage data and history remain on your computer. Claude and Meshy credentials are used in memory for HTTPS requests to their respective endpoints; redirects are disabled. Copilot uses GitHub CLI authentication for github.com. Antigravity uses its own CLI authentication. Kotam opens credential files read-only and never writes tokens, API keys or HTTP error bodies to its logs or history. Custom commands execute locally with your permissions and may have their own network behavior.
 
-Settings, quota-only history (retained for seven days), notification state and logs are in `%APPDATA%/Kotam/`. The tray menu opens the settings file.
+Settings, quota-only history (up to seven days, with reads and pruning limited to the newest 16 MiB), notification state and logs are in `%APPDATA%/Kotam/`. The tray menu opens the settings file.
 
 ## Security
 
-The settings file can execute commands through custom providers. Child processes inherit your user environment, except that `MESHY_API_KEY`, `GH_TOKEN`, `GITHUB_TOKEN`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and every variable whose name ends in `_TOKEN`, `_API_KEY` or `_SECRET` are removed from the environment of custom commands and of `agy`. Add only commands you trust. HTTP requests to Claude and Meshy use direct TLS connections and do not inherit environment proxy settings.
+The settings file can execute commands through custom providers. Child processes inherit your user environment, except that `TOKEN`, `API_KEY`, `SECRET` and every variable whose name ends in `_TOKEN`, `_API_KEY`, `_SECRET`, `_ACCESS_KEY` or `_PRIVATE_KEY` are removed (case-insensitively) from custom commands, `agy` and `gh`. GitHub CLI also clears `GH_HOST` and receives a fresh `GH_TOKEN` only for an explicitly selected account. Add only commands you trust. HTTP requests to Claude and Meshy use direct TLS connections and do not inherit environment proxy settings.
+
+The widget attaches as a child window of Explorer's taskbar (`Shell_TrayWnd`), sharing its input queue. File access, provider detection, network requests, process launches and UI Automation queries run on background workers to keep the main UI thread responsive. Set `gorev_cubugu = false` to disable this integration.
 
 ## Settings
 
@@ -86,7 +88,7 @@ Each command uses `ad` (pool name), `komut` (executable followed by separate arg
 {"plan":"Example","windows":[{"name":"Session","used_percent":25,"resets_at":"2026-12-24T01:00:00Z","length_minutes":300}],"warnings":[]}
 ```
 
-The timestamp is ISO 8601 with timezone. A missing percentage is unknown; missing duration or reset time hides the pacing marker. A multi-pool object such as `{"claude": {...}, "codex": {...}}` also works. Colliding or reserved command names receive an `ozel:` prefix and a numeric suffix if needed. Multi-pool command outputs use a command-specific namespace. Up to 20 custom pools are shown.
+The timestamp is ISO 8601 with timezone. A missing percentage is unknown; missing duration or reset time hides the pacing marker. A multi-pool object such as `{"claude": {...}, "codex": {...}}` also works. Colliding or reserved command names receive an `ozel:` prefix and a numeric suffix if needed. Multi-pool command outputs use a command-specific namespace. Up to 20 custom pools are shown. Command names and individual multi-pool keys are limited to 80 characters.
 
 To opt in to an existing `limit.py` script supporting `--json`, replace the default `ozel = []` line with:
 

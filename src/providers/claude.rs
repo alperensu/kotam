@@ -224,7 +224,7 @@ mod tests {
             &self,
             _: &Path,
             _: &[&str],
-            _: &[(&str, Option<&str>)],
+            _: &[(&std::ffi::OsStr, Option<&str>)],
             _: Duration,
         ) -> Result<String, Error> {
             panic!("unexpected command")

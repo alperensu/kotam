@@ -11,11 +11,7 @@ use tiny_skia::{Color, FillRule, LineCap, PathBuilder, Pixmap, Stroke, Transform
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-        System::{
-            LibraryLoader::GetModuleHandleW,
-            Registry::*,
-            Threading::{GetCurrentProcessId, GetCurrentThreadId},
-        },
+        System::{LibraryLoader::GetModuleHandleW, Registry::*, Threading::GetCurrentProcessId},
         UI::{
             HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
@@ -25,7 +21,6 @@ use windows::{
     core::{PCWSTR, w},
 };
 
-pub const EVENT: u32 = WM_APP + 3;
 pub const RESTART: usize = 1;
 pub const CHANGED: usize = 2;
 pub const LEFT: usize = 3;
@@ -36,12 +31,11 @@ pub const TRAY_LEFT: usize = 7;
 pub const TRAY_RIGHT: usize = 8;
 const CLASS: PCWSTR = w!("KotamTaskbarWidget");
 const OBSERVER: PCWSTR = w!("KotamShellObserver");
+const TIP: PCWSTR = w!("KotamWidgetTip");
 const ANIMATION_MS: f32 = 450.0;
 
 fn post(code: usize, value: isize) {
-    unsafe {
-        let _ = PostThreadMessageW(GetCurrentThreadId(), EVENT, WPARAM(code), LPARAM(value));
-    }
+    crate::window_event(crate::Event::Shell(code, value));
 }
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
@@ -80,13 +74,19 @@ unsafe extern "system" fn observer_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
     }
     LRESULT(0)
 }
+unsafe extern "system" fn tip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
 pub struct Observer(pub HWND);
 impl Observer {
     pub fn new() -> Result<Self> {
         unsafe {
             let instance = GetModuleHandleW(None)?;
-            let classes: [(PCWSTR, WNDPROC); 2] =
-                [(CLASS, Some(proc)), (OBSERVER, Some(observer_proc))];
+            let classes: [(PCWSTR, WNDPROC); 3] = [
+                (CLASS, Some(proc)),
+                (OBSERVER, Some(observer_proc)),
+                (TIP, Some(tip_proc)),
+            ];
             for (name, callback) in classes {
                 let class = WNDCLASSW {
                     lpszClassName: name,
@@ -151,7 +151,7 @@ pub fn keys(c: &Config, snapshot: &Snapshot) -> Vec<String> {
 fn theme_color(light: bool) -> [u8; 3] {
     if light { [26; 3] } else { [255; 3] }
 }
-fn light_theme() -> bool {
+pub(crate) fn light_theme() -> bool {
     let mut value = 0u32;
     let mut size = 4;
     unsafe {
@@ -190,7 +190,11 @@ impl Value {
     fn from_pool(p: &Pool, now: Time) -> Self {
         if let Some(v) = p.narrowest(now).and_then(|w| w.left(now)) {
             Self::Percent(v.clamp(0.0, 100.0))
-        } else if p.windows.iter().any(|w| w.unlimited && w.known(now)) {
+        } else if p
+            .windows
+            .iter()
+            .any(|w| !w.extra() && w.unlimited && w.known(now))
+        {
             Self::Unlimited
         } else if p.key == "meshy"
             && let Some(v) = p.windows.iter().find_map(|w| w.credit_balance(now))
@@ -294,19 +298,36 @@ fn placement(
     bar: RECT,
     tray: RECT,
     foreign: &[RECT],
-    screen_middle: i32,
+    limit: i32,
     full: i32,
     compact: i32,
     scale: f32,
 ) -> Option<Placement> {
     let px = |n: f32| (n * scale).round() as i32;
-    let mut right = tray.left - px(2.0);
-    let limit = screen_middle + px(160.0);
-    for r in foreign {
-        if r.left < tray.left && r.right > limit && r.top < bar.bottom && r.bottom > bar.top {
-            right = right.min(r.left - px(8.0));
+    let height = bar.bottom - bar.top;
+    if height <= 0 || bar.right - bar.left < height {
+        return None;
+    }
+    let mut edge = tray.left;
+    loop {
+        let next = foreign
+            .iter()
+            .filter(|r| {
+                r.left < edge
+                    && r.right >= edge - 16
+                    && r.right > r.left
+                    && r.top < bar.bottom
+                    && r.bottom > bar.top
+            })
+            .map(|r| r.left)
+            .min();
+        match next {
+            Some(left) => edge = left,
+            None => break,
         }
     }
+    let right = edge - if edge == tray.left { px(2.0) } else { px(8.0) };
+    let limit = limit.max(bar.left);
     let (width, compact) = if right - full >= limit {
         (full, false)
     } else if right - compact >= limit {
@@ -387,9 +408,9 @@ fn image(
     light: bool,
     hover: Option<usize>,
     now: Instant,
-) -> Pixmap {
+) -> Result<Pixmap> {
     let (width, spans) = layout(fonts, items, compact, scale);
-    let mut pm = Pixmap::new(width, height).unwrap();
+    let mut pm = Pixmap::new(width, height).ok_or_else(|| anyhow!("Invalid widget dimensions"))?;
     // Nonzero alpha makes the entire widget reliably hit-testable.
     pm.fill(Color::from_rgba8(0, 0, 0, 1));
     let color = theme_color(light);
@@ -462,7 +483,7 @@ fn image(
             );
         }
     }
-    pm
+    Ok(pm)
 }
 fn rect(hwnd: HWND) -> Result<RECT> {
     let mut r = RECT::default();
@@ -507,7 +528,7 @@ impl Widget {
             parent,
             placement: None,
             scale: 1.0,
-            light: light_theme(),
+            light: false,
             items: Vec::new(),
             hover: None,
             surface: None,
@@ -533,7 +554,12 @@ impl Widget {
         snapshot: &Snapshot,
         selected: &[String],
         now: Time,
+        shell: &crate::taskbar::State,
     ) -> Result<bool> {
+        let previous_tip = self
+            .hover
+            .and_then(|i| self.items.get(i))
+            .map(|i| (i.key.clone(), i.tip.clone()));
         self.items = items(
             snapshot,
             selected,
@@ -541,7 +567,15 @@ impl Widget {
             Instant::now(),
             std::mem::take(&mut self.items),
         );
-        self.reposition(fonts, true)
+        if previous_tip
+            != self
+                .hover
+                .and_then(|i| self.items.get(i))
+                .map(|i| (i.key.clone(), i.tip.clone()))
+        {
+            self.hide_tip();
+        }
+        self.reposition(fonts, true, shell)
     }
     /// On Windows 11 the taskbar is drawn by a full-width XAML child window
     /// (`DesktopWindowContentBridge`) owned by Explorer. A child created later
@@ -576,15 +610,28 @@ impl Widget {
             );
         }
     }
-    pub fn reposition(&mut self, fonts: &mut Fonts, force: bool) -> Result<bool> {
+    pub fn reposition(
+        &mut self,
+        fonts: &mut Fonts,
+        force: bool,
+        shell: &crate::taskbar::State,
+    ) -> Result<bool> {
         if !self.alive() {
             return Err(anyhow!("Taskbar disappeared"));
         }
         let bar = rect(self.parent)?;
+        if bar.bottom <= bar.top || bar.right - bar.left < bar.bottom - bar.top {
+            self.hide_tip();
+            self.placement = None;
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+            return Ok(false);
+        }
         let tray = unsafe { FindWindowExW(Some(self.parent), None, w!("TrayNotifyWnd"), None)? };
         let tray = rect(tray)?;
         let scale = unsafe { GetDpiForWindow(self.parent) }.max(96) as f32 / 96.0;
-        let light = light_theme();
+        let light = shell.light;
         let mut foreign = Vec::new();
         unsafe {
             let mut pid = 0;
@@ -603,14 +650,14 @@ impl Widget {
                 child = GetWindow(h, GW_HWNDNEXT).ok();
             }
         }
-        let desired = if self.items.is_empty() || bar.right - bar.left < bar.bottom - bar.top {
+        let desired = if self.items.is_empty() {
             None
         } else {
             placement(
                 bar,
                 tray,
                 &foreign,
-                unsafe { GetSystemMetrics(SM_CXSCREEN) } / 2,
+                shell.limit(self.parent, bar, scale),
                 layout(fonts, &self.items, false, scale).0 as i32,
                 layout(fonts, &self.items, true, scale).0 as i32,
                 scale,
@@ -622,9 +669,8 @@ impl Widget {
             || desired.is_some_and(|p| rect(self.hwnd).ok() != Some(p.rect));
         self.scale = scale;
         self.light = light;
-        if changed || force {
+        if changed {
             self.hide_tip();
-            self.hover = None;
         }
         self.placement = desired;
         if let Some(p) = desired {
@@ -663,13 +709,16 @@ impl Widget {
             self.light,
             self.hover,
             Instant::now(),
-        );
+        )?;
         let dims = (pm.width(), pm.height());
         if self.surface.is_none() || self.dimensions != dims {
             self.surface = Some(Surface::new(dims.0, dims.1)?);
             self.dimensions = dims;
         }
-        let surface = self.surface.as_mut().unwrap();
+        let surface = self
+            .surface
+            .as_mut()
+            .ok_or_else(|| anyhow!("Widget surface unavailable"))?;
         surface.copy(&pm);
         surface.present(self.hwnd, None, 255)
     }
@@ -722,7 +771,7 @@ impl Widget {
                         | WS_EX_TOOLWINDOW
                         | WS_EX_TOPMOST
                         | WS_EX_TRANSPARENT,
-                    OBSERVER,
+                    TIP,
                     w!("Kotam"),
                     WS_POPUP,
                     0,
@@ -756,6 +805,7 @@ impl Widget {
         Ok(())
     }
     pub fn hide_tip(&mut self) {
+        self.hover = None;
         if let Some(hwnd) = self.tip.take() {
             unsafe {
                 let _ = DestroyWindow(hwnd);
@@ -798,9 +848,9 @@ pub fn png(
             light,
             None,
             instant,
-        );
-        let mut background =
-            Pixmap::new(widget.width() + (16.0 * scale) as u32, widget.height()).unwrap();
+        )?;
+        let mut background = Pixmap::new(widget.width() + (16.0 * scale) as u32, widget.height())
+            .ok_or_else(|| anyhow!("Invalid preview dimensions"))?;
         let v = if light { 243 } else { 28 };
         background.fill(Color::from_rgba8(v, v, v, 255));
         background.draw_pixmap(
@@ -901,21 +951,99 @@ mod tests {
             ..bar
         };
         assert_eq!(
-            placement(bar, tray, &[], 960, 200, 80, 1.0)
+            placement(bar, tray, &[], 1120, 200, 80, 1.0)
                 .unwrap()
                 .rect
                 .right,
             1601
         );
-        let p = placement(bar, tray, &[foreign], 960, 200, 80, 1.0).unwrap();
+        let p = placement(bar, tray, &[foreign], 1120, 200, 80, 1.0).unwrap();
         assert_eq!(p.rect.right, 1466);
         assert!(!p.compact);
         assert!(
-            placement(bar, tray, &[foreign], 960, 400, 80, 1.0)
+            placement(bar, tray, &[foreign], 1120, 400, 80, 1.0)
                 .unwrap()
                 .compact
         );
-        assert!(placement(bar, tray, &[foreign], 960, 400, 350, 1.0).is_none());
+        assert!(placement(bar, tray, &[foreign], 1120, 400, 350, 1.0).is_none());
+    }
+    #[test]
+    fn extra_usage_never_drives_widget() {
+        let now = chrono::Utc::now();
+        let mut p = Pool {
+            key: "claude".into(),
+            windows: vec![
+                crate::model::Window {
+                    name: "5h".into(),
+                    used: Some(40.0),
+                    ..Default::default()
+                },
+                crate::model::Window {
+                    name: "weekly".into(),
+                    used: Some(51.0),
+                    ..Default::default()
+                },
+                crate::model::Window {
+                    name: "extra usage".into(),
+                    used: Some(90.0),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(p.narrowest(now).unwrap().name, "weekly");
+        assert_eq!(Value::from_pool(&p, now), Value::Percent(49.0));
+        p.windows.drain(..2);
+        assert!(p.narrowest(now).is_none());
+        assert_eq!(Value::from_pool(&p, now), Value::Unknown);
+    }
+    #[test]
+    fn task_button_edge_and_foreign_chain() {
+        let bar = RECT {
+            left: 0,
+            top: 1032,
+            right: 1920,
+            bottom: 1080,
+        };
+        let tray = RECT { left: 1600, ..bar };
+        let adjacent = RECT {
+            left: 1490,
+            right: 1590,
+            ..bar
+        };
+        let chain = RECT {
+            left: 1390,
+            right: 1480,
+            ..bar
+        };
+        let isolated = RECT {
+            left: 1100,
+            right: 1300,
+            ..bar
+        };
+        let foreign = [isolated, chain, adjacent];
+        let left_aligned = placement(bar, tray, &foreign, 300 + 12, 300, 100, 1.0).unwrap();
+        assert_eq!(left_aligned.rect.right, 1382);
+        assert!(!left_aligned.compact);
+        let centered = placement(bar, tray, &foreign, 1200 + 12, 300, 100, 1.0).unwrap();
+        assert!(centered.compact);
+        assert!(placement(bar, tray, &foreign, 1350 + 12, 300, 100, 1.0).is_none());
+        assert!(
+            placement(
+                RECT {
+                    bottom: bar.top,
+                    ..bar
+                },
+                tray,
+                &[],
+                0,
+                200,
+                80,
+                1.0
+            )
+            .is_none()
+        );
+        assert!(placement(RECT { right: 20, ..bar }, tray, &[], 0, 200, 80, 1.0).is_none());
     }
     #[test]
     fn themes_and_defaults() {

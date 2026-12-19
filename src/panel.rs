@@ -16,7 +16,7 @@ use windows::{
             },
             Gdi::*,
         },
-        System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
+        System::LibraryLoader::GetModuleHandleW,
         UI::{
             HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
             Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE},
@@ -25,7 +25,6 @@ use windows::{
     },
     core::w,
 };
-pub const PANEL_EVENT: u32 = WM_APP + 2;
 pub const CLOSE: usize = 1;
 pub const REFRESH: usize = 2;
 pub const SCROLL: usize = 3;
@@ -35,14 +34,7 @@ pub const FADE: usize = 6;
 const FADE_TIMER: usize = 1;
 const CLASS: windows::core::PCWSTR = w!("KotamPanel");
 fn post(code: usize, value: isize) {
-    unsafe {
-        let _ = PostThreadMessageW(
-            GetCurrentThreadId(),
-            PANEL_EVENT,
-            WPARAM(code),
-            LPARAM(value),
-        );
-    }
+    crate::window_event(crate::Event::Panel(code, value));
 }
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {

@@ -241,7 +241,7 @@ impl Pool {
     pub fn narrowest(&self, now: Time) -> Option<&Window> {
         self.windows
             .iter()
-            .filter(|w| w.left(now).is_some())
+            .filter(|w| !w.extra() && w.left(now).is_some())
             .min_by(|a, b| a.left(now).unwrap().total_cmp(&b.left(now).unwrap()))
     }
     pub fn mode(&self, now: Time) -> Mode {

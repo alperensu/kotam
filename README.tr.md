@@ -16,7 +16,7 @@ Gösterge, birincil Windows 11 görev çubuğunda bildirim alanının hemen solu
 
 ![Kotam görev çubuğu göstergesi (sahte örnek veri)](docs/taskbar.png)
 
-Kotam menüsünden göstergeyi açıp kapatabilir ve abonelikleri seçebilirsiniz. Varsayılan olarak algılanan en fazla üç abonelik seçilir. Gösterge oluşturulamazsa kota simgeleri tepside gösterilir. Kotam logosu menüye ve çıkış komutuna erişim sağlar.
+Kotam menüsünden göstergeyi açıp kapatabilir ve abonelikleri seçebilirsiniz. Varsayılan olarak algılanan en fazla üç abonelik seçilir. Gösterge oluşturulamazsa kota simgeleri tepside gösterilir. Kotam logosu menüye ve çıkış komutuna erişim sağlar. Gösterge yalnız birincil ekranı destekler. Çok sayıda uygulama açıkken görev düğmelerine yer bırakmak için sıkışık moda geçebilir veya gizlenebilir. Kapatmak için `gorev_cubugu = false` ayarını kullanın. Eski kullanıcılar, gösterge açıkken yinelenen kota simgelerini önlemek için `tepside = []` ayarını kullanabilir.
 
 Görev çubuğuna bağlanmadan sahte JSON verisinden tanı görseli oluşturmak için:
 
@@ -54,11 +54,13 @@ cargo build --release
 
 Telemetri veya hesap sunucusu yoktur. Kullanım verileri ve geçmiş bilgisayarınızda kalır. Claude ve Meshy kimlik verileri bellekte kendi HTTPS uç noktaları için kullanılır; yönlendirmeler kapalıdır. Copilot, github.com için GitHub CLI kimlik doğrulamasını, Antigravity ise kendi CLI kimlik doğrulamasını kullanır. Kotam kimlik dosyalarını salt okunur açar; belirteçleri, API anahtarlarını ve HTTP hata gövdelerini günlüğe veya geçmişe yazmaz. Özel komutlar sizin izinlerinizle çalışır ve kendi ağ erişimine sahip olabilir.
 
-Ayarlar, limit ölçümlerinin yedi günlük geçmişi, bildirim durumu ve günlükler `%APPDATA%/Kotam/` altındadır. Ayar dosyası tepsi menüsünden açılabilir.
+Ayarlar, limit ölçümlerinin en fazla yedi günlük geçmişi (okuma ve budama en yeni 16 MiB ile sınırlıdır), bildirim durumu ve günlükler `%APPDATA%/Kotam/` altındadır. Ayar dosyası tepsi menüsünden açılabilir.
 
 ## Güvenlik
 
-Ayar dosyası özel sağlayıcılar aracılığıyla komut çalıştırabilir. Alt süreçler kullanıcı ortamını devralır; yalnız `MESHY_API_KEY`, `GH_TOKEN`, `GITHUB_TOKEN`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` ile adı `_TOKEN`, `_API_KEY` veya `_SECRET` ile biten tüm değişkenler özel komutların ve `agy`'nin ortamından çıkarılır. Yalnız güvendiğiniz komutları ekleyin. Claude ve Meshy HTTP istekleri doğrudan TLS bağlantısı kullanır; ortam vekil sunucu ayarları devralınmaz.
+Ayar dosyası özel sağlayıcılar aracılığıyla komut çalıştırabilir. Alt süreçler kullanıcı ortamını devralır; `TOKEN`, `API_KEY`, `SECRET` ile adı `_TOKEN`, `_API_KEY`, `_SECRET`, `_ACCESS_KEY` veya `_PRIVATE_KEY` ile biten tüm değişkenler büyük/küçük harf ayrımı yapılmadan özel komutların, `agy` ve `gh` ortamından çıkarılır. GitHub CLI için ayrıca `GH_HOST` kaldırılır ve yalnız açıkça seçilen hesap için yeni `GH_TOKEN` verilir. Yalnız güvendiğiniz komutları ekleyin. Claude ve Meshy HTTP istekleri doğrudan TLS bağlantısı kullanır; ortam vekil sunucu ayarları devralınmaz.
+
+Gösterge, Explorer görev çubuğuna (`Shell_TrayWnd`) alt pencere olarak bağlanır ve girdi kuyruğunu paylaşır. Dosya işlemleri, sağlayıcı algılama, ağ istekleri, süreç başlatma ve UI Automation sorguları ana arayüz iş parçacığının yanıt verebilmesi için arka planda çalışır. Bu bütünleştirmeyi `gorev_cubugu = false` ile kapatabilirsiniz.
 
 ## Ayarlar
 
@@ -86,7 +88,7 @@ Her komut `ad` (havuz adı), `komut` (çalıştırılabilir dosya ve ayrı argü
 {"plan":"Örnek","windows":[{"name":"Oturum","used_percent":25,"resets_at":"2026-12-24T01:00:00Z","length_minutes":300}],"warnings":[]}
 ```
 
-Tarih saat dilimi içeren ISO 8601 biçimindedir. Yüzde yoksa bilinmiyor kabul edilir; pencere uzunluğu veya sıfırlanma tarihi eksikse zaman işareti gizlenir. `{"claude": {...}, "codex": {...}}` gibi çok havuzlu nesne de desteklenir. Çakışan veya ayrılmış komut adlarına `ozel:` öneki ve gerekirse sayısal son ek verilir. Çok havuzlu çıktılar komuta özgü anahtar kullanır. En fazla 20 özel havuz gösterilir.
+Tarih saat dilimi içeren ISO 8601 biçimindedir. Yüzde yoksa bilinmiyor kabul edilir; pencere uzunluğu veya sıfırlanma tarihi eksikse zaman işareti gizlenir. `{"claude": {...}, "codex": {...}}` gibi çok havuzlu nesne de desteklenir. Çakışan veya ayrılmış komut adlarına `ozel:` öneki ve gerekirse sayısal son ek verilir. Çok havuzlu çıktılar komuta özgü anahtar kullanır. En fazla 20 özel havuz gösterilir. Komut adları ve çok havuzlu çıktıdaki her havuz anahtarı 80 karakterle sınırlıdır.
 
 `--json` destekleyen mevcut bir `limit.py` betiğini isteğe bağlı kullanmak için varsayılan `ozel = []` satırını aşağıdakiyle değiştirin.
 

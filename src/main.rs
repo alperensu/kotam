@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 mod fetch;
 mod i18n;
+mod io;
 mod model;
 mod native_tray;
 mod panel;
@@ -8,6 +9,7 @@ mod providers;
 mod render;
 mod storage;
 mod sys;
+mod taskbar;
 mod widget;
 
 use anyhow::{Context, Result};
@@ -21,13 +23,12 @@ use std::{
     sync::mpsc::{self, Sender},
     time::Instant,
 };
-use storage::{Config, History, InvalidConfig, Notices, Storage};
+use storage::{Config, History, Notices, Storage};
 use tray_icon::menu::{
     CheckMenuItem, ContextMenu, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu,
 };
 use windows::Win32::{
-    Foundation::{LPARAM, POINT, WPARAM},
-    System::Threading::GetCurrentThreadId,
+    Foundation::{HWND, LPARAM, POINT, WPARAM},
     UI::{
         HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
         WindowsAndMessaging::*,
@@ -37,14 +38,38 @@ use windows::Win32::{
 const WAKE: u32 = WM_APP + 1;
 enum Event {
     Menu(MenuId),
-    Fetched(u64, Box<dyn providers::Provider>, Vec<Pool>),
+    Detected(u64),
+    Fetched(u64, Box<dyn providers::Provider>, Vec<Pool>, bool),
+    Shell(usize, isize),
+    Panel(usize, isize),
+    Io(io::Reply),
+    Taskbar(taskbar::Update),
 }
-fn send(tx: &Sender<Event>, thread: u32, event: Event) {
-    if tx.send(event).is_ok() {
-        unsafe {
-            let _ = PostThreadMessageW(thread, WAKE, WPARAM(0), LPARAM(0));
+#[derive(Clone)]
+struct Events {
+    tx: Sender<Event>,
+    hwnd: isize,
+}
+impl Events {
+    fn send(&self, event: Event) -> bool {
+        if self.tx.send(event).is_err() {
+            return false;
         }
+        unsafe {
+            let _ = PostMessageW(Some(HWND(self.hwnd as *mut _)), WAKE, WPARAM(0), LPARAM(0));
+        }
+        true
     }
+}
+thread_local! {
+    static WINDOW_EVENTS: std::cell::OnceCell<Events> = const { std::cell::OnceCell::new() };
+}
+fn window_event(event: Event) {
+    WINDOW_EVENTS.with(|sink| {
+        if let Some(sink) = sink.get() {
+            sink.send(event);
+        }
+    });
 }
 struct Menus {
     menu: Menu,
@@ -238,9 +263,6 @@ fn guid_for(path: &std::path::Path, key: &str) -> u128 {
     }
     (0x6b6f74616d2d4c8au128 << 64) | hash as u128
 }
-fn guid(key: &str) -> Option<u128> {
-    Some(guid_for(&std::env::current_exe().ok()?, key))
-}
 // Modal box: only for fatal errors while starting. It blocks the message loop,
 // so notifications and settings warnings use tray balloons instead.
 fn message_box(message: &str) {
@@ -282,11 +304,22 @@ fn icons_lost(since: &mut Option<Instant>, visible: bool, now: Instant) -> bool 
         now.duration_since(*since.get_or_insert(now)) >= ICON_GRACE
     }
 }
-fn processed_config_error(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<InvalidConfig>().is_some()
+fn debounced(last: &mut Option<Instant>, now: Instant) -> bool {
+    if last.is_some_and(|t| now.duration_since(t).as_secs() < 1) {
+        return true;
+    }
+    *last = Some(now);
+    false
+}
+fn record_widget_failure(failures: &mut VecDeque<Instant>, now: Instant) -> bool {
+    failures.retain(|t| now.duration_since(*t).as_secs() <= 30);
+    failures.push_back(now);
+    failures.len() >= 3
 }
 struct App {
-    store: Storage,
+    io: io::Worker,
+    exe: PathBuf,
+    shell: taskbar::State,
     config: Config,
     fonts: Fonts,
     menus: Menus,
@@ -298,11 +331,14 @@ struct App {
     widget_timer: usize,
     fallback: bool,
     fallback_notified: bool,
+    widget_failures: VecDeque<Instant>,
+    restart_at: Option<Instant>,
+    changed_at: Option<Instant>,
     widget_hidden: bool,
     no_icon_since: Option<Instant>,
     failed: bool,
     shown_warnings: Vec<&'static str>,
-    config_modified: Option<std::time::SystemTime>,
+    reload_pending: bool,
     next_source_id: u64,
     snapshot: Snapshot,
     sources: Vec<Source>,
@@ -311,12 +347,10 @@ struct App {
     panel: Option<Panel>,
     busy: bool,
     attempted: bool,
-    tx: Sender<Event>,
-    thread: u32,
+    events: Events,
     refresh_timer: usize,
     notice_timer: usize,
     pending_notices: VecDeque<String>,
-    last_prune: chrono::NaiveDate,
     closed_on_tray: Option<Instant>,
 }
 struct Source {
@@ -341,20 +375,12 @@ fn tray_keys(config: &Config, snapshot: &Snapshot) -> Vec<String> {
 }
 impl Source {
     fn new(id: u64, provider: Box<dyn providers::Provider>) -> Self {
-        let pools = if provider.detect() {
-            vec![Pool {
-                key: provider.key().into(),
-                ..Default::default()
-            }]
-        } else {
-            Vec::new()
-        };
         Self {
             id,
             key: provider.key().into(),
             started: None,
             provider: Some(provider),
-            pools,
+            pools: Vec::new(),
             next: Instant::now(),
         }
     }
@@ -411,38 +437,56 @@ impl App {
     fn widget_update(&mut self, update_data: bool) {
         let selected = widget::keys(&self.config, &self.snapshot);
         let old_fallback = self.fallback;
-        self.fallback = false;
         if !self.config.gorev_cubugu || selected.is_empty() {
             self.widget = None;
             self.widget_hidden = false;
+            self.fallback = false;
+            self.fallback_notified = false;
+            self.widget_failures.clear();
         } else {
             if self.widget.as_ref().is_some_and(|w| !w.alive()) {
                 self.widget = None;
             }
             let created = self.widget.is_none();
+            if created
+                && self
+                    .widget_failures
+                    .back()
+                    .is_some_and(|t| t.elapsed().as_secs() < 2)
+            {
+                self.animation_timer();
+                return;
+            }
             if created {
                 self.widget = widget::Widget::new().ok();
             }
             let result = match self.widget.as_mut() {
-                Some(w) if created || update_data => {
-                    w.sync(&mut self.fonts, &self.snapshot, &selected, Utc::now())
-                }
-                Some(w) => w.reposition(&mut self.fonts, false),
+                Some(w) if created || update_data => w.sync(
+                    &mut self.fonts,
+                    &self.snapshot,
+                    &selected,
+                    Utc::now(),
+                    &self.shell,
+                ),
+                Some(w) => w.reposition(&mut self.fonts, false, &self.shell),
                 None => Err(anyhow::anyhow!("Widget unavailable")),
             };
             match result {
                 Ok(visible) => {
+                    self.fallback = false;
+                    self.fallback_notified = false;
+                    self.widget_failures.clear();
                     if !visible && !self.widget_hidden {
-                        self.store
-                            .log("Görev çubuğu göstergesi için yeterli yer yok");
+                        self.io.log("Görev çubuğu göstergesi için yeterli yer yok");
                     }
                     self.widget_hidden = !visible;
                 }
                 Err(_) => {
                     self.widget = None;
-                    self.fallback = true;
-                    if !old_fallback {
-                        self.store.log("Görev çubuğu göstergesi oluşturulamadı");
+                    self.fallback |=
+                        record_widget_failure(&mut self.widget_failures, Instant::now());
+                    if self.fallback && !old_fallback {
+                        self.io.log("Görev çubuğu göstergesi oluşturulamadı");
                     }
                 }
             }
@@ -471,13 +515,16 @@ impl App {
     }
     fn shell_event(&mut self, event: usize, value: isize) {
         match event {
-            widget::RESTART => {
+            widget::RESTART if !debounced(&mut self.restart_at, Instant::now()) => {
+                self.shell.clear_edge();
                 self.widget = None;
                 self.icons.clear();
                 self.no_guid.clear();
                 self.sync_icons();
             }
-            widget::CHANGED => self.sync_icons(),
+            widget::CHANGED if !debounced(&mut self.changed_at, Instant::now()) => {
+                self.sync_icons()
+            }
             widget::LEFT => {
                 if let Some(w) = &mut self.widget {
                     w.hide_tip();
@@ -509,7 +556,8 @@ impl App {
                 if let Some(w) = &mut self.widget {
                     let _ = w.hover(
                         &mut self.fonts,
-                        (event == widget::MOVE).then_some(value as i16 as i32),
+                        (event == widget::MOVE && self.panel.is_none())
+                            .then_some(value as i16 as i32),
                     );
                 }
             }
@@ -521,7 +569,7 @@ impl App {
             && p.redraw(&mut self.fonts, &self.snapshot, &self.history, self.busy)
                 .is_err()
         {
-            self.store.log("Panel çizilemedi");
+            self.io.log("Panel çizilemedi");
             self.panel = None;
         }
     }
@@ -554,7 +602,14 @@ impl App {
         }
         for (key, item) in &self.menus.pools {
             let detected = self.snapshot.pools.iter().any(|p| &p.key == key);
-            item.set_enabled(detected);
+            item.set_enabled(
+                detected
+                    && !(self.config.tepside.is_empty()
+                        && !self.config.gorev_cubugu
+                        && selected.len() == 1
+                        && selected.contains(key)),
+            );
+            item.set_checked(keys.contains(key));
             item.set_text(if detected {
                 model::pool_name(key).to_owned()
             } else {
@@ -601,7 +656,8 @@ impl App {
                     self.icons.remove(key);
                 }
             }
-            if retry_guid && let Some(id) = guid(key) {
+            if retry_guid {
+                let id = guid_for(&self.exe, key);
                 self.next_icon_id += 1;
                 match native_tray::Tray::new(
                     self.observer.0,
@@ -620,7 +676,7 @@ impl App {
                     Err(e) => {
                         add_failed |= e.downcast_ref::<native_tray::AddFailed>().is_some();
                         self.no_guid.insert(key.clone(), Instant::now());
-                        self.store.log(
+                        self.io.log(
                             "GUID ile tepsi simgesi eklenemedi; GUID olmadan yeniden deneniyor",
                         );
                     }
@@ -649,7 +705,7 @@ impl App {
                 }
                 Err(e) => {
                     add_failed |= e.downcast_ref::<native_tray::AddFailed>().is_some();
-                    self.store.log("Tepsi simgesi oluşturulamadı");
+                    self.io.log("Tepsi simgesi oluşturulamadı");
                 }
             }
         }
@@ -663,7 +719,7 @@ impl App {
             visible || !add_failed,
             Instant::now(),
         ) {
-            self.store
+            self.io
                 .log("2 dakikadır hiçbir tepsi simgesi kurulamadı; uygulama kapanıyor");
             self.failed = true;
             unsafe {
@@ -687,7 +743,7 @@ impl App {
             }
         }
     }
-    fn update_config(&mut self, mut c: Config) {
+    fn update_config(&mut self, c: Config, providers: Vec<Box<dyn providers::Provider>>) {
         let old = &self.config;
         // Preserve session state and in-flight reads for providers unaffected by settings.
         let custom_changed = |key: &str| {
@@ -702,7 +758,7 @@ impl App {
             a != b
         };
         let mut previous = std::mem::take(&mut self.sources);
-        for provider in providers::sources(&c) {
+        for provider in providers {
             let key = provider.key();
             let changed = match key {
                 "codex" => old.codex_hesap != c.codex_hesap,
@@ -724,9 +780,7 @@ impl App {
             self.pending_notices.clear();
         }
         let schedule = c.aralik_dk != old.aralik_dk;
-        c.windows_ile_baslat = sys::autostart_enabled();
         self.config = c;
-        self.config_modified = self.store.config_modified();
         self.menus.sync(&self.config);
         if schedule {
             self.schedule();
@@ -737,23 +791,40 @@ impl App {
         self.notify_config();
         self.redraw();
     }
-    fn reload_config(&mut self) {
-        let modified = self.store.config_modified();
-        if modified == self.config_modified {
-            return;
-        }
-        match self.store.reload_config() {
-            Ok(c) => self.update_config(c),
-            Err(e) => {
-                // Keep the last valid settings; the file is left as the user wrote it
-                // and this version of it is reported only once.
-                if processed_config_error(&e) {
-                    self.config_modified = modified;
-                    self.store
-                        .log("Ayarlar okunamadı; son geçerli ayarlar kullanılıyor");
-                    self.notify(i18n::t("settings_reload_failed"));
-                } else {
-                    self.store.log("Ayarlar yeniden yüklenemedi");
+    fn io_reply(&mut self, reply: io::Reply) {
+        match reply {
+            io::Reply::Config { reload, result } => {
+                if reload {
+                    self.reload_pending = false;
+                }
+                match result {
+                    Ok(Some(loaded)) => self.update_config(loaded.config, loaded.providers),
+                    Ok(None) => (),
+                    Err(invalid) => {
+                        if invalid {
+                            self.notify(i18n::t("settings_reload_failed"));
+                        }
+                        self.menus.sync(&self.config);
+                        self.sync_tray();
+                    }
+                }
+                if !self.config.bildirimler {
+                    self.next_notice();
+                }
+                self.refresh_sources();
+            }
+            io::Reply::History(entries) => {
+                self.history.extend(entries);
+                self.history
+                    .retain(|h| h.time >= Utc::now() - Duration::hours(24));
+                self.redraw();
+            }
+            io::Reply::Notices(lang, messages) => {
+                if lang == i18n::current() && self.config.bildirimler {
+                    self.pending_notices.extend(messages);
+                    if self.notice_timer == 0 {
+                        self.next_notice();
+                    }
                 }
             }
         }
@@ -780,7 +851,7 @@ impl App {
             }
         }
         if changed {
-            self.store.log("Çekim zaman aşımı");
+            self.io.log("Çekim zaman aşımı");
             self.merge_sources();
             self.update_busy();
             self.sync_icons();
@@ -796,7 +867,12 @@ impl App {
         }
     }
     fn refresh(&mut self) {
-        self.reload_config();
+        if !self.reload_pending {
+            self.reload_pending = true;
+            self.io.reload();
+        }
+    }
+    fn refresh_sources(&mut self) {
         self.expire_fetches();
         let now = Instant::now();
         for source in &mut self.sources {
@@ -806,25 +882,19 @@ impl App {
             let Some(mut provider) = source.provider.take() else {
                 continue;
             };
-            if !provider.detect() {
-                source.pools.clear();
-                source.provider = Some(provider);
-                continue;
-            }
-            if source.pools.is_empty() {
-                source.pools.push(Pool {
-                    key: provider.key().into(),
-                    ..Default::default()
-                });
-            }
             source.next = now + provider.interval();
             source.started = Some(now);
             let id = source.id;
-            let tx = self.tx.clone();
-            let thread = self.thread;
+            let events = self.events.clone();
             std::thread::spawn(move || {
-                let pools = provider.read(&providers::NativeIo, Utc::now());
-                send(&tx, thread, Event::Fetched(id, provider, pools));
+                let detected = provider.detect();
+                let pools = if detected {
+                    events.send(Event::Detected(id));
+                    provider.read(&providers::NativeIo, Utc::now())
+                } else {
+                    Vec::new()
+                };
+                events.send(Event::Fetched(id, provider, pools, detected));
             });
         }
         self.merge_sources();
@@ -848,15 +918,46 @@ impl App {
         self.menus.sync_pools(&pools, &self.config);
         self.snapshot.pools = pools;
     }
-    fn fetched(&mut self, id: u64, provider: Box<dyn providers::Provider>, pools: Vec<Pool>) {
+    fn detected(&mut self, id: u64) {
+        if let Some(source) = self.sources.iter_mut().find(|s| s.id == id)
+            && source.pools.is_empty()
+        {
+            source.pools.push(Pool {
+                key: source.key.clone(),
+                ..Default::default()
+            });
+            self.merge_sources();
+            self.sync_icons();
+            self.redraw();
+        }
+    }
+    fn fetched(
+        &mut self,
+        id: u64,
+        provider: Box<dyn providers::Provider>,
+        pools: Vec<Pool>,
+        detected: bool,
+    ) {
         let Some(index) = self.sources.iter().position(|s| s.id == id) else {
             return;
         };
+        self.sources[index].next = if detected {
+            Instant::now() + provider.interval()
+        } else {
+            Instant::now()
+        };
         let mut pools = self.sources[index].complete(provider, pools);
+        if !detected {
+            self.merge_sources();
+            self.update_busy();
+            self.sync_icons();
+            self.redraw();
+            return;
+        }
         self.merge_sources();
         pools.retain(|p| self.snapshot.pools.iter().any(|other| other.key == p.key));
         self.update_busy();
-        self.attempted = true;
+        self.attempted |= detected;
         self.menus.refresh.set_enabled(!self.busy);
         let now = Utc::now();
         let s = Snapshot {
@@ -876,23 +977,13 @@ impl App {
                     })
                     .collect::<Vec<_>>()
                     .join(" ");
-                self.store.log(&format!("{} {values}", p.key));
+                self.io.log(&format!("{} {values}", p.key));
             }
         }
-        match self.store.append(&s, now) {
-            Ok(entries) => self.history.extend(entries),
-            Err(_) => self.store.log("Geçmiş kaydedilemedi"),
-        }
-        self.history.retain(|h| h.time >= now - Duration::hours(24));
+        self.io.append(s.clone(), now);
         let messages = self.notices.update(&s, now, self.config.bildirimler);
-        if self.store.save_notices(&self.notices).is_ok() {
-            self.pending_notices.extend(messages);
-            if self.notice_timer == 0 {
-                self.next_notice();
-            }
-        } else {
-            self.store.log("Bildirim durumu kaydedilemedi");
-        }
+        self.io
+            .save_notices(self.notices.clone(), i18n::current(), messages);
         self.merge_sources();
         self.snapshot.measured = Some(now);
         self.sync_icons();
@@ -904,7 +995,7 @@ impl App {
         }
         if let Some(message) = self.pending_notices.pop_front() {
             if !self.notify(&message) {
-                self.store.log("Bildirim gösterilemedi");
+                self.io.log("Bildirim gösterilemedi");
             }
             if self.notice_timer == 0 {
                 self.notice_timer = unsafe { SetTimer(None, 0, 10_000, None) };
@@ -938,6 +1029,9 @@ impl App {
         {
             self.refresh();
         }
+        if let Some(w) = &mut self.widget {
+            w.hide_tip();
+        }
         match Panel::open(point) {
             Ok(mut p) => {
                 if p.redraw(&mut self.fonts, &self.snapshot, &self.history, self.busy)
@@ -946,10 +1040,10 @@ impl App {
                     p.show();
                     self.panel = Some(p);
                 } else {
-                    self.store.log("Panel çizilemedi");
+                    self.io.log("Panel çizilemedi");
                 }
             }
-            Err(_) => self.store.log("Panel açılamadı"),
+            Err(_) => self.io.log("Panel açılamadı"),
         }
     }
     fn panel_event(&mut self, code: usize, value: isize) {
@@ -997,82 +1091,36 @@ impl App {
             return true;
         }
         if id == *self.menus.settings.id() {
-            sys::open_path(&self.store.settings());
+            self.io.open_settings();
             return true;
         }
-        let previous_autostart = sys::autostart_enabled();
         let selected = widget::keys(&self.config, &self.snapshot);
-        let result = self.store.change_config(|c| {
-            if id == *self.menus.notices.id() {
-                c.bildirimler = self.menus.notices.is_checked();
-            } else if id == *self.menus.auto.id() {
-                let on = self.menus.auto.is_checked();
-                if sys::set_autostart(on).is_ok() {
-                    c.windows_ile_baslat = on;
-                } else {
-                    self.store.log("Windows başlangıç kaydı değiştirilemedi");
-                }
-            } else if id == *self.menus.widget_enabled.id() {
-                c.gorev_cubugu = self.menus.widget_enabled.is_checked();
-            } else if let Some((key, item)) =
-                self.menus.widget_pools.iter().find(|(_, i)| id == *i.id())
-            {
-                let mut keys = if c.gorev_cubugu_havuzlar.is_empty() {
-                    selected.clone()
-                } else {
-                    c.gorev_cubugu_havuzlar.clone()
-                };
-                if item.is_checked() && !keys.contains(key) {
-                    keys.push(key.clone());
-                } else if !item.is_checked() && selected.len() > 1 {
-                    keys.retain(|k| k != key);
-                }
-                c.gorev_cubugu_havuzlar = keys;
-            } else if let Some((key, item)) = self.menus.pools.iter().find(|(_, i)| id == *i.id()) {
-                if item.is_checked() {
-                    if !c.tepside.contains(key) {
-                        c.tepside.push(key.clone());
-                    }
-                } else {
-                    c.tepside.retain(|k| k != key);
-                }
-            } else if let Some((n, _)) = self.menus.intervals.iter().find(|(_, i)| id == *i.id()) {
-                c.aralik_dk = *n;
-            } else if let Some((language, _)) =
-                self.menus.languages.iter().find(|(_, i)| id == *i.id())
-            {
-                c.dil = (*language).into();
-            }
-        });
-        match result {
-            Ok(c) => {
-                self.update_config(c);
-                self.refresh();
-            }
-            Err(e) => {
-                if previous_autostart != sys::autostart_enabled() {
-                    let _ = sys::set_autostart(previous_autostart);
-                }
-                if e.downcast_ref::<InvalidConfig>().is_some() {
-                    // The file on disk is unusable: it is not overwritten.
-                    self.config_modified = self.store.config_modified();
-                    self.notify(i18n::t("settings_reload_failed"));
-                }
-                self.store.log("Ayarlar kaydedilemedi");
-                self.menus.sync(&self.config);
-                self.sync_tray();
-            }
-        }
-        if !self.config.bildirimler {
-            self.next_notice();
-        }
+        let change: io::Change = if id == *self.menus.notices.id() {
+            io::Change::Notices(self.menus.notices.is_checked())
+        } else if id == *self.menus.auto.id() {
+            io::Change::Auto(self.menus.auto.is_checked())
+        } else if id == *self.menus.widget_enabled.id() {
+            io::Change::Widget(self.menus.widget_enabled.is_checked())
+        } else if let Some((key, item)) =
+            self.menus.widget_pools.iter().find(|(_, i)| id == *i.id())
+        {
+            io::Change::WidgetPool(key.clone(), item.is_checked(), selected)
+        } else if let Some((key, item)) = self.menus.pools.iter().find(|(_, i)| id == *i.id()) {
+            io::Change::TrayPool(key.clone(), item.is_checked(), selected)
+        } else if let Some((n, _)) = self.menus.intervals.iter().find(|(_, i)| id == *i.id()) {
+            io::Change::Interval(*n)
+        } else if let Some((language, _)) = self.menus.languages.iter().find(|(_, i)| id == *i.id())
+        {
+            io::Change::Language((*language).into())
+        } else {
+            return true;
+        };
+        self.io.change(change);
         true
     }
     fn minute(&mut self) {
         let now = Utc::now();
-        if self.last_prune != now.date_naive() && self.store.prune(now).is_ok() {
-            self.last_prune = now.date_naive();
-        }
+        self.io.prune(now);
         self.sync_icons();
         self.notify_config();
         self.redraw();
@@ -1085,51 +1133,58 @@ fn run() -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    let store = Storage::open().inspect_err(|_| {
-        message_box("Depolama açılamadı. / Could not open storage.");
-    })?;
-    let mut config = match store.load_config() {
-        Ok(c) => c,
-        Err(_) => {
-            store.log("Ayarlar okunamadı");
-            message_box("Ayarlar okunamadı. / Could not read settings.");
-            return Err(anyhow::anyhow!("Ayarlar okunamadı"));
-        }
-    };
-    config.windows_ile_baslat = sys::autostart_enabled();
+    let (store, loaded, history, notices, fonts, config_modified, now, exe) =
+        std::thread::spawn(|| -> Result<_> {
+            let store = Storage::open()?;
+            let loaded = io::Loaded::new(store.load_config()?);
+            let now = Utc::now();
+            if store.prune(now).is_err() {
+                store.log("Geçmiş budanamadı");
+            }
+            let history = store.history(now);
+            let notices = store.load_notices();
+            let fonts = Fonts::load()?;
+            let modified = store.config_modified();
+            let exe = std::env::current_exe()?;
+            Ok((store, loaded, history, notices, fonts, modified, now, exe))
+        })
+        .join()
+        .map_err(|_| anyhow::anyhow!("Initialization failed"))?
+        .inspect_err(|_| message_box("Kotam başlatılamadı. / Could not start Kotam."))?;
+    let config = loaded.config;
     i18n::install(&config.dil);
-    let now = Utc::now();
-    if store.prune(now).is_err() {
-        store.log("Geçmiş budanamadı");
-    }
-    let history = store.history(now);
-    let notices = store.load_notices();
-    let fonts = Fonts::load().inspect_err(|_| {
-        store.log("Yazı tipi yüklenemedi");
-        message_box("Yazı tipi yüklenemedi. / Could not load font.");
-    })?;
     panel::register()?;
     let menus = Menus::new(&config)?;
-    let sources = providers::sources(&config)
+    let sources = loaded
+        .providers
         .into_iter()
         .enumerate()
         .map(|(index, provider)| Source::new(index as u64, provider))
         .collect::<Vec<_>>();
     let next_source_id = sources.len() as u64;
-    let config_modified = store.config_modified();
     let mut msg = MSG::default();
     unsafe {
         let _ = PeekMessageW(&mut msg, None, WM_APP, WM_APP, PM_NOREMOVE);
     }
-    let thread = unsafe { GetCurrentThreadId() };
     let (tx, rx) = mpsc::channel();
-    let mt = tx.clone();
-    MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| {
-        send(&mt, thread, Event::Menu(e.id))
-    })));
     let observer = widget::Observer::new()?;
+    let events = Events {
+        tx,
+        hwnd: observer.0.0 as isize,
+    };
+    WINDOW_EVENTS.with(|sink| {
+        let _ = sink.set(events.clone());
+    });
+    let mt = events.clone();
+    MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| {
+        mt.send(Event::Menu(e.id));
+    })));
+    let (io, writer) = io::Worker::start(store, config_modified, now.date_naive(), events.clone());
+    taskbar::start(events.clone());
     let mut app = App {
-        store,
+        io,
+        exe,
+        shell: taskbar::State::default(),
         config,
         fonts,
         menus,
@@ -1141,11 +1196,14 @@ fn run() -> Result<()> {
         widget_timer: 0,
         fallback: false,
         fallback_notified: false,
+        widget_failures: VecDeque::new(),
+        restart_at: None,
+        changed_at: None,
         widget_hidden: false,
         no_icon_since: None,
         failed: false,
         shown_warnings: Vec::new(),
-        config_modified,
+        reload_pending: false,
         next_source_id,
         snapshot: Snapshot::default(),
         sources,
@@ -1154,14 +1212,13 @@ fn run() -> Result<()> {
         panel: None,
         busy: false,
         attempted: false,
-        tx,
-        thread,
+        events,
         refresh_timer: 0,
         notice_timer: 0,
         pending_notices: VecDeque::new(),
-        last_prune: now.date_naive(),
         closed_on_tray: None,
     };
+    app.sync_icons();
     app.refresh();
     app.notify_config();
     let heartbeat = unsafe { SetTimer(None, 0, 1000, None) };
@@ -1181,7 +1238,22 @@ fn run() -> Result<()> {
                         break 'messages;
                     }
                 }
-                Event::Fetched(id, provider, pools) => app.fetched(id, provider, pools),
+                Event::Detected(id) => app.detected(id),
+                Event::Fetched(id, provider, pools, detected) => {
+                    app.fetched(id, provider, pools, detected)
+                }
+                Event::Io(reply) => app.io_reply(reply),
+                Event::Shell(code, value) => app.shell_event(code, value),
+                Event::Panel(code, value) => app.panel_event(code, value),
+                Event::Taskbar(update) => {
+                    if app.shell.update(update) {
+                        let fallback = app.fallback;
+                        app.widget_update(false);
+                        if fallback != app.fallback {
+                            app.sync_tray();
+                        }
+                    }
+                }
             }
         }
         match msg.message {
@@ -1200,10 +1272,6 @@ fn run() -> Result<()> {
             }
             WM_TIMER if msg.hwnd.is_invalid() && msg.wParam.0 == app.widget_timer => {
                 app.animation_frame()
-            }
-            widget::EVENT if msg.hwnd.is_invalid() => app.shell_event(msg.wParam.0, msg.lParam.0),
-            panel::PANEL_EVENT if msg.hwnd.is_invalid() => {
-                app.panel_event(msg.wParam.0, msg.lParam.0)
             }
             WM_TIMER if msg.hwnd.is_invalid() && msg.wParam.0 == app.refresh_timer => app.refresh(),
             WM_TIMER if msg.hwnd.is_invalid() && msg.wParam.0 == minute => app.minute(),
@@ -1228,7 +1296,11 @@ fn run() -> Result<()> {
             let _ = KillTimer(None, app.notice_timer);
         }
     }
-    anyhow::ensure!(!app.failed, "Tepsi simgesi eklenemedi");
+    let failed = app.failed;
+    drop(app); // detach the widget before waiting for pending disk writes
+    drop(rx);
+    let _ = writer.join();
+    anyhow::ensure!(!failed, "Tepsi simgesi eklenemedi");
     Ok(())
 }
 fn live_args(args: &[std::ffi::OsString]) -> Result<(PathBuf, Option<&str>)> {
@@ -1399,10 +1471,26 @@ fn main() {
 mod tests {
     use super::*;
     #[test]
-    fn transient_config_error_is_retried() {
-        assert!(processed_config_error(&InvalidConfig.into()));
-        assert!(!processed_config_error(
-            &std::io::Error::new(std::io::ErrorKind::PermissionDenied, "locked").into()
+    fn shell_events_are_debounced_and_widget_failures_need_three_attempts() {
+        use std::time::Duration;
+        let now = Instant::now();
+        let mut last = None;
+        assert!(!debounced(&mut last, now));
+        assert!(debounced(&mut last, now + Duration::from_millis(999)));
+        assert!(!debounced(&mut last, now + Duration::from_secs(1)));
+        let mut failures = VecDeque::new();
+        assert!(!record_widget_failure(&mut failures, now));
+        assert!(!record_widget_failure(
+            &mut failures,
+            now + Duration::from_secs(2)
+        ));
+        assert!(record_widget_failure(
+            &mut failures,
+            now + Duration::from_secs(4)
+        ));
+        assert!(!record_widget_failure(
+            &mut failures,
+            now + Duration::from_secs(35)
         ));
     }
     #[test]

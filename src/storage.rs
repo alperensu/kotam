@@ -62,6 +62,7 @@ impl Default for Config {
 }
 const CONFIG_LIMIT: u64 = 1024 * 1024;
 const BACKUP_LIMIT: usize = 5;
+const HISTORY_LIMIT: u64 = 16 * 1024 * 1024;
 const BACKUP_PREFIX: &str = "ayarlar.toml.bozuk-";
 const CREDIT_LIMIT: f64 = 1e9;
 fn valid_credit(n: f64) -> bool {
@@ -166,6 +167,13 @@ fn detect_sources(c: &Config) -> Vec<String> {
         .map(|p| p.key().to_owned())
         .collect()
 }
+fn backup_name(name: &str) -> bool {
+    let Some(stamp) = name.strip_prefix(BACKUP_PREFIX) else {
+        return false;
+    };
+    chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%dT%H%M%S%.9fZ")
+        .is_ok_and(|t| t.format("%Y%m%dT%H%M%S%.9fZ").to_string() == stamp)
+}
 impl Storage {
     pub fn open() -> Result<Self> {
         let dir = dirs::config_dir()
@@ -204,7 +212,10 @@ impl Storage {
         };
         let mut backups: Vec<_> = entries
             .flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with(BACKUP_PREFIX))
+            .filter(|e| {
+                e.file_type().is_ok_and(|t| t.is_file() && !t.is_symlink())
+                    && e.file_name().to_str().is_some_and(backup_name)
+            })
             .map(|e| e.path())
             .collect();
         backups.sort();
@@ -268,6 +279,9 @@ impl Storage {
             {
                 *key = replacement.clone();
             }
+        }
+        for custom in &mut c.ozel {
+            custom.ad = crate::providers::bounded_name(custom.ad.trim());
         }
         let mut seen = std::collections::HashSet::new();
         c.tepside.retain(|key| seen.insert(key.clone()));
@@ -334,24 +348,25 @@ impl Storage {
     }
     pub fn history(&self, now: Time) -> Vec<History> {
         read_history(&self.history_path())
+            .unwrap_or_default()
+            .into_iter()
             .filter(|h| h.time >= now - Duration::hours(24))
             .collect()
     }
     pub fn prune(&self, now: Time) -> Result<()> {
         let path = self.history_path();
-        if !path.exists() {
+        if !path.try_exists()? {
             return Ok(());
         }
-        let temp = path.with_extension("tmp");
-        let mut data = std::io::BufWriter::new(fs::File::create(&temp)?);
-        for h in read_history(&path).filter(|h| h.time >= now - Duration::days(7)) {
+        let mut data = Vec::new();
+        for h in read_history(&path)?
+            .into_iter()
+            .filter(|h| h.time >= now - Duration::days(7))
+        {
             serde_json::to_writer(&mut data, &h)?;
-            data.write_all(b"\n")?;
+            data.push(b'\n');
         }
-        data.flush()?;
-        drop(data);
-        fs::rename(temp, path)?;
-        Ok(())
+        atomic(&path, &data)
     }
     pub fn append(&self, s: &Snapshot, now: Time) -> Result<Vec<History>> {
         let entries: Vec<_> = s
@@ -401,10 +416,31 @@ impl Storage {
     }
 }
 fn atomic(path: &Path, data: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, data)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let (tmp, mut file) = loop {
+        let tmp = path.with_extension(format!(
+            "tmp-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    };
+    let written = file.write_all(data);
+    drop(file);
+    let result = written.and_then(|()| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(result?)
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct History {
@@ -421,19 +457,36 @@ pub struct History {
     #[serde(default, rename = "kalan", skip_serializing_if = "Option::is_none")]
     pub remaining: Option<f64>,
 }
-fn read_history(path: &Path) -> impl Iterator<Item = History> {
-    fs::File::open(path)
-        .ok()
-        .into_iter()
-        .flat_map(|f| BufReader::new(f).split(b'\n').map_while(Result::ok))
-        .filter_map(|s| serde_json::from_slice(&s).ok())
+fn read_history(path: &Path) -> Result<Vec<History>> {
+    let mut f = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let len = f.metadata()?.len();
+    let start = len.saturating_sub(HISTORY_LIMIT);
+    // Include the preceding byte to determine whether the tail starts on a line boundary.
+    f.seek(SeekFrom::Start(start.saturating_sub(1)))?;
+    let mut reader = BufReader::new(f.take(HISTORY_LIMIT + u64::from(start > 0)));
+    if start > 0 {
+        reader.skip_until(b'\n')?;
+    }
+    let mut history = Vec::new();
+    for line in reader.split(b'\n') {
+        if let Ok(entry) = serde_json::from_slice(&line?) {
+            history.push(entry);
+        }
+    }
+    Ok(history)
 }
 pub fn trend(history: &[History], pool: &str, now: Time) -> Vec<(f64, Option<f64>)> {
     let mut grouped = BTreeMap::<Time, Option<f64>>::new();
-    for h in history
-        .iter()
-        .filter(|h| h.pool == pool && h.time >= now - Duration::hours(24) && h.time <= now)
-    {
+    for h in history.iter().filter(|h| {
+        h.pool == pool
+            && h.time >= now - Duration::hours(24)
+            && h.time <= now
+            && !(h.pool == "claude" && h.window.eq_ignore_ascii_case("extra usage"))
+    }) {
         let value = if h.unknown {
             None
         } else {
@@ -449,11 +502,11 @@ pub fn trend(history: &[History], pool: &str, now: Time) -> Vec<(f64, Option<f64
         .map(|(t, v)| (1.0 - (now - t).num_seconds() as f64 / 86400.0, v))
         .collect()
 }
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Notices {
     states: BTreeMap<String, BTreeMap<String, NoticeState>>,
 }
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct NoticeState {
     reset: Option<Time>,
     used: Option<f64>,
@@ -474,7 +527,7 @@ impl Notices {
     pub fn update(&mut self, s: &Snapshot, now: Time, enabled: bool) -> Vec<String> {
         let mut messages = Vec::new();
         for p in &s.pools {
-            for w in &p.windows {
+            for w in p.windows.iter().filter(|w| !w.extra()) {
                 let Some(left) = w.left(now) else { continue };
                 let used = 100.0 - left;
                 let role = window_role(&p.key, &w.name);
@@ -589,6 +642,91 @@ mod tests {
         Storage { dir }
     }
     #[test]
+    fn prune_only_generated_backup_files() {
+        let store = temp_store("backup-pattern");
+        for day in 1..=7 {
+            fs::write(
+                store
+                    .dir
+                    .join(format!("{BACKUP_PREFIX}202612{day:02}T123456.123456789Z")),
+                "backup",
+            )
+            .unwrap();
+        }
+        let notes = store.dir.join(format!("{BACKUP_PREFIX}notes.txt"));
+        fs::write(&notes, "keep").unwrap();
+        let dir = store
+            .dir
+            .join(format!("{BACKUP_PREFIX}20260101T123456.123456789Z"));
+        fs::create_dir(&dir).unwrap();
+        store.prune_backups();
+        assert!(notes.is_file());
+        assert!(dir.is_dir());
+        assert!(
+            !store
+                .dir
+                .join(format!("{BACKUP_PREFIX}20261201T123456.123456789Z"))
+                .exists()
+        );
+        assert!(
+            store
+                .dir
+                .join(format!("{BACKUP_PREFIX}20261203T123456.123456789Z"))
+                .exists()
+        );
+        assert!(!backup_name("ayarlar.toml.bozuk-20261201T123456.123Z"));
+        assert!(!backup_name(
+            "ayarlar.toml.bozuk-20261301T123456.123456789Z"
+        ));
+        fs::remove_dir_all(store.dir).unwrap();
+    }
+    #[test]
+    fn config_custom_name_is_bounded() {
+        let store = temp_store("custom-name");
+        fs::write(
+            store.settings(),
+            format!("[[ozel]]\nad = \"{}\"\n", "ü".repeat(100)),
+        )
+        .unwrap();
+        let config = store.load_config_with(|_| unreachable!()).unwrap();
+        assert_eq!(config.ozel[0].ad.chars().count(), 80);
+        fs::remove_dir_all(store.dir).unwrap();
+    }
+    #[test]
+    fn atomic_leaves_existing_temp_file_untouched() {
+        let store = temp_store("atomic-unique");
+        let old = store.settings().with_extension("tmp");
+        fs::write(&old, b"keep").unwrap();
+        atomic(&store.settings(), b"new").unwrap();
+        atomic(&store.settings(), b"newer").unwrap();
+        assert_eq!(fs::read(&old).unwrap(), b"keep");
+        assert_eq!(fs::read(store.settings()).unwrap(), b"newer");
+        fs::remove_dir_all(store.dir).unwrap();
+    }
+    #[test]
+    fn oversized_history_keeps_recent_complete_lines() {
+        let store = temp_store("history-tail");
+        let now = chrono::Utc::now();
+        let mut bytes = vec![b'x'; HISTORY_LIMIT as usize + 100];
+        bytes.push(b'\n');
+        let entry = History {
+            time: now,
+            pool: "codex".into(),
+            window: "primary".into(),
+            used: Some(25.0),
+            unknown: false,
+            remaining: None,
+        };
+        serde_json::to_writer(&mut bytes, &entry).unwrap();
+        bytes.push(b'\n');
+        fs::write(store.history_path(), bytes).unwrap();
+        assert_eq!(store.history(now).len(), 1);
+        store.prune(now).unwrap();
+        assert!(fs::metadata(store.history_path()).unwrap().len() < 1024);
+        assert_eq!(store.history(now).len(), 1);
+        fs::remove_dir_all(store.dir).unwrap();
+    }
+    #[test]
     fn hot_reload_keeps_unusable_file_and_last_settings() {
         let store = temp_store("hot-reload");
         let good = "aralik_dk = 10\ntepside = [\"codex\"]\n[[ozel]]\nad = \"Demo\"\nkomut = [\"demo.exe\"]\n";
@@ -627,7 +765,10 @@ mod tests {
             fs::read_dir(&store.dir)
                 .unwrap()
                 .flatten()
-                .filter(|e| e.file_name().to_string_lossy().starts_with(BACKUP_PREFIX))
+                .filter(|e| {
+                    e.file_type().is_ok_and(|t| t.is_file() && !t.is_symlink())
+                        && e.file_name().to_str().is_some_and(backup_name)
+                })
                 .count(),
             1
         );
@@ -915,6 +1056,32 @@ mod tests {
         assert_eq!(n.update(&s, now, true).len(), 1);
     }
     #[test]
+    fn extra_usage_does_not_trigger_quota_notices_or_trend() {
+        let now = chrono::Utc::now();
+        let s = Snapshot {
+            pools: vec![Pool {
+                key: "claude".into(),
+                windows: vec![Window {
+                    name: "extra usage".into(),
+                    used: Some(95.0),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            measured: Some(now),
+        };
+        assert!(Notices::default().update(&s, now, true).is_empty());
+        let history = [History {
+            pool: "claude".into(),
+            window: "extra usage".into(),
+            time: now,
+            used: Some(95.0),
+            unknown: false,
+            remaining: None,
+        }];
+        assert!(trend(&history, "claude", now).is_empty());
+    }
+    #[test]
     fn both_thresholds_on_first_measurement() {
         let now = chrono::Utc::now();
         let s = model::parse(
@@ -964,7 +1131,7 @@ mod tests {
         store.append(&s, now - Duration::days(8)).unwrap();
         store.append(&s, now - Duration::hours(1)).unwrap();
         store.prune(now).unwrap();
-        assert_eq!(read_history(&store.history_path()).count(), 1);
+        assert_eq!(read_history(&store.history_path()).unwrap().len(), 1);
         assert_eq!(store.history(now).len(), 1);
         fs::remove_file(store.history_path()).unwrap();
         fs::remove_dir(store.dir).unwrap();

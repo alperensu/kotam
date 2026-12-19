@@ -46,14 +46,14 @@ pub trait Io: Send + Sync {
     fn get(&self, url: &str, headers: &[(&str, &str)], timeout: Duration) -> Result<Value, Error>;
     fn run_agy(&self, program: &Path, args: &[&str], timeout: Duration) -> Result<String, Error> {
         let names = secret_env_names();
-        let env: Vec<_> = names.iter().map(|n| (n.as_str(), None)).collect();
+        let env: Vec<_> = names.iter().map(|n| (n.as_os_str(), None)).collect();
         self.run(program, args, &env, timeout)
     }
     fn run(
         &self,
         program: &Path,
         args: &[&str],
-        env: &[(&str, Option<&str>)],
+        env: &[(&std::ffi::OsStr, Option<&str>)],
         timeout: Duration,
     ) -> Result<String, Error>;
 }
@@ -95,14 +95,14 @@ impl Io for NativeIo {
     }
     fn run_agy(&self, program: &Path, args: &[&str], timeout: Duration) -> Result<String, Error> {
         let names = secret_env_names();
-        let env: Vec<_> = names.iter().map(|n| (n.as_str(), None)).collect();
+        let env: Vec<_> = names.iter().map(|n| (n.as_os_str(), None)).collect();
         crate::fetch::run_command(program, args, &env, timeout, true)
     }
     fn run(
         &self,
         program: &Path,
         args: &[&str],
-        env: &[(&str, Option<&str>)],
+        env: &[(&std::ffi::OsStr, Option<&str>)],
         timeout: Duration,
     ) -> Result<String, Error> {
         crate::fetch::run_command(program, args, env, timeout, false)
@@ -110,29 +110,28 @@ impl Io for NativeIo {
 }
 
 // Environment variables that must not reach custom commands or `agy`.
-fn is_secret_env(name: &str) -> bool {
+fn is_secret_env(name: &std::ffi::OsStr) -> bool {
+    // Match ASCII names/suffixes even when an environment name contains unpaired UTF-16.
     let name = name.to_ascii_uppercase();
-    [
-        "MESHY_API_KEY",
-        "GH_TOKEN",
-        "GITHUB_TOKEN",
-        "ANTHROPIC_API_KEY",
-        "OPENAI_API_KEY",
-    ]
-    .contains(&name.as_str())
-        || ["_TOKEN", "_API_KEY", "_SECRET"]
-            .iter()
-            .any(|suffix| name.ends_with(suffix))
+    ["TOKEN", "API_KEY", "SECRET"].iter().any(|n| name == *n)
+        || [
+            "_TOKEN",
+            "_API_KEY",
+            "_SECRET",
+            "_ACCESS_KEY",
+            "_PRIVATE_KEY",
+        ]
+        .iter()
+        .any(|suffix| name.as_encoded_bytes().ends_with(suffix.as_bytes()))
 }
-// Names of the variables of this process that are removed from child environments.
-pub fn secret_env_names() -> Vec<String> {
+pub fn secret_env_names() -> Vec<OsString> {
     secret_names(std::env::vars_os().map(|(name, _)| name))
 }
-fn secret_names(names: impl Iterator<Item = OsString>) -> Vec<String> {
-    names
-        .filter_map(|name| name.into_string().ok())
-        .filter(|name| is_secret_env(name))
-        .collect()
+fn secret_names(names: impl Iterator<Item = OsString>) -> Vec<OsString> {
+    names.filter(|name| is_secret_env(name)).collect()
+}
+pub fn bounded_name(name: &str) -> String {
+    name.chars().take(80).collect()
 }
 
 pub trait Provider: Send {
@@ -249,7 +248,8 @@ pub fn custom_keys(config: &Config) -> Vec<(&crate::storage::CustomConfig, Strin
         .filter(|c| !c.ad.trim().is_empty())
         .take(CUSTOM_LIMIT)
     {
-        let name = c.ad.trim();
+        let bounded = bounded_name(c.ad.trim());
+        let name = bounded.as_str();
         let reserved = crate::model::KNOWN.contains(&name)
             || name == "kotam"
             || name.starts_with("ozel:")
@@ -357,7 +357,7 @@ mod fixtures {
             &self,
             program: &Path,
             args: &[&str],
-            env: &[(&str, Option<&str>)],
+            env: &[(&std::ffi::OsStr, Option<&str>)],
             _: Duration,
         ) -> Result<String, Error> {
             let Reply::Command {
@@ -401,12 +401,20 @@ mod fixtures {
             "NPM_TOKEN",
             "My_Service_Api_Key",
             "AWS_SECRET",
+            "token",
+            "api_key",
+            "Secret",
+            "AWS_SECRET_ACCESS_KEY",
+            "SSH_PRIVATE_KEY",
         ] {
-            assert!(is_secret_env(name), "{name}");
+            assert!(is_secret_env(name.as_ref()), "{name}");
         }
         for name in ["PATH", "TOKEN_DIR", "API_KEYS", "SECRETARY", "USERPROFILE"] {
-            assert!(!is_secret_env(name), "{name}");
+            assert!(!is_secret_env(name.as_ref()), "{name}");
         }
+        use std::os::windows::ffi::OsStringExt;
+        let invalid = OsString::from_wide(&[0xd800, 95, 84, 79, 75, 69, 78]);
+        assert_eq!(secret_names([invalid.clone()].into_iter()), [invalid]);
         let names = ["Path", "KOTAM_X_SECRET", "GITHUB_TOKEN", "HOME"].map(OsString::from);
         assert_eq!(
             secret_names(names.into_iter()),

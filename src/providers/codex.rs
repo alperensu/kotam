@@ -3,6 +3,7 @@ use std::{
     collections::HashMap,
     fs,
     io::{Read, Seek, SeekFrom},
+    os::windows::fs::MetadataExt,
     time::Instant,
 };
 
@@ -137,7 +138,28 @@ fn add_window(
 // Each rollout file is scanned backwards and the scan stops at the first
 // (physically last) event that carries a valid timestamp. Across files the
 // event with the newest timestamp wins.
-type Measurement = Option<(Option<Time>, Value)>;
+type Measurement = Option<(Option<Time>, Pool)>;
+
+fn measurement(limits: &Value) -> Pool {
+    let mut pool = Pool {
+        key: "codex".into(),
+        plan: plan(&limits["plan_type"]).chars().take(200).collect(),
+        ..Default::default()
+    };
+    for (key, label) in [("primary", "primary"), ("secondary", "weekly")] {
+        let w = &limits[key];
+        if w.is_object() {
+            add_window(
+                &mut pool,
+                label,
+                &w["used_percent"],
+                w["resets_at"].as_f64().and_then(epoch),
+                w["window_minutes"].as_f64(),
+            );
+        }
+    }
+    pool
+}
 struct CachedFile {
     mtime: std::time::SystemTime,
     len: u64,
@@ -197,7 +219,7 @@ fn scan_range(
             {
                 let stamp = iso(&event["timestamp"]);
                 if newest.as_ref().is_none_or(|(t, _)| stamp > *t) {
-                    *newest = Some((stamp, limits.clone()));
+                    *newest = Some((stamp, measurement(limits)));
                 }
                 dated = stamp.is_some();
             }
@@ -255,26 +277,40 @@ fn scan_sessions(root: &Path, now: Time, cache: &mut SessionCache) -> Pool {
     let started = Instant::now();
     let timed_out = || started.elapsed() > Duration::from_secs(20);
     let mut files = Vec::new();
-    let mut dirs = vec![root.to_path_buf()];
-    while let Some(dir) = dirs.pop() {
+    const REPARSE_POINT: u32 = 0x400;
+    const ENTRY_LIMIT: usize = 50_000;
+    const FILE_LIMIT: usize = 10_000;
+    const DEPTH_LIMIT: usize = 6;
+    let mut visited = 0;
+    let mut dirs = vec![(root.to_path_buf(), 0)];
+    while let Some((dir, depth)) = dirs.pop() {
         if timed_out() {
             return unknown("codex", Error::Timeout);
         }
+        if !fs::symlink_metadata(&dir)
+            .is_ok_and(|m| m.is_dir() && m.file_attributes() & REPARSE_POINT == 0)
+        {
+            continue;
+        }
         if let Ok(entries) = fs::read_dir(dir) {
             for entry in entries.flatten() {
+                visited += 1;
                 if timed_out() {
                     return unknown("codex", Error::Timeout);
                 }
-                if let Ok(kind) = entry.file_type() {
-                    if kind.is_dir() {
-                        dirs.push(entry.path());
-                    } else if kind.is_file()
+                if visited > ENTRY_LIMIT || files.len() >= FILE_LIMIT {
+                    return unknown("codex", "session scan limit reached");
+                }
+                if let Ok(meta) = fs::symlink_metadata(entry.path()) {
+                    if meta.file_attributes() & REPARSE_POINT != 0 {
+                        continue;
+                    }
+                    if meta.is_dir() && depth < DEPTH_LIMIT {
+                        dirs.push((entry.path(), depth + 1));
+                    } else if meta.is_file()
                         && entry.path().extension().is_some_and(|s| s == "jsonl")
                     {
-                        files.push((
-                            entry.metadata().and_then(|m| m.modified()).ok(),
-                            entry.path(),
-                        ));
+                        files.push((meta.modified().ok(), entry.path()));
                     }
                 }
             }
@@ -287,6 +323,11 @@ fn scan_sessions(root: &Path, now: Time, cache: &mut SessionCache) -> Pool {
         .retain(|path, _| files.iter().any(|(_, p)| p == path));
     let mut newest: Measurement = None;
     for (_, path) in files {
+        if !fs::symlink_metadata(&path)
+            .is_ok_and(|m| m.is_file() && m.file_attributes() & REPARSE_POINT == 0)
+        {
+            continue;
+        }
         let Ok(mut file) = fs::File::open(&path) else {
             continue;
         };
@@ -340,7 +381,7 @@ fn scan_sessions(root: &Path, now: Time, cache: &mut SessionCache) -> Pool {
             break;
         }
     }
-    let Some((stamp, limits)) = newest else {
+    let Some((stamp, mut pool)) = newest else {
         return unknown(
             "codex",
             if timed_out() {
@@ -350,23 +391,6 @@ fn scan_sessions(root: &Path, now: Time, cache: &mut SessionCache) -> Pool {
             },
         );
     };
-    let mut pool = Pool {
-        key: "codex".into(),
-        plan: plan(&limits["plan_type"]),
-        ..Default::default()
-    };
-    for (key, label) in [("primary", "primary"), ("secondary", "weekly")] {
-        let w = &limits[key];
-        if w.is_object() {
-            add_window(
-                &mut pool,
-                label,
-                &w["used_percent"],
-                w["resets_at"].as_f64().and_then(epoch),
-                w["window_minutes"].as_f64(),
-            );
-        }
-    }
     if pool.windows.len() < 2 {
         pool.warnings
             .push("latest core rate_limits fields are missing/empty".into());
@@ -491,7 +515,7 @@ mod tests {
         let len = file.metadata().unwrap().len();
         let mut found = None;
         assert!(scan_range(&mut file, 0, len, &mut found, &|| false).is_some());
-        assert_eq!(found.unwrap().1["primary"]["used_percent"], 5);
+        assert_eq!(found.unwrap().1.windows[0].used, Some(5.0));
         drop(file);
         fs::remove_file(root.join("c.jsonl")).unwrap();
         // Across files the event with the newest timestamp wins, whatever the file order.
