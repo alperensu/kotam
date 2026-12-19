@@ -18,7 +18,7 @@ Ekran görüntülerindeki ölçümler ve geçmiş tamamen sahte örnek verilerdi
 | Codex | `$CODEX_HOME` (varsayılan `%USERPROFILE%/.codex`) veya CodexBar anlık görüntüsü. Önce `%APPDATA%/CodexBar/codex-accounts/snapshots.json`, sonra son değiştirilmiş 40 `sessions/**/*.jsonl` dosyasındaki en yeni tarihli ana limit olayı. Ağ çağrısı yok. 45 dakikayı aşan ölçümler bilinmiyor sayılır. Birden fazla CodexBar hesabı varsa seçim gerekir. | Genel aralık |
 | Antigravity | PATH'te veya `%LOCALAPPDATA%/agy/bin/agy.exe` konumunda agy. `agy -p /usage --output-format json` komutunu 30 saniye zaman aşımıyla çalıştırır. Model turu/belirteci tüketmeyen başarılı limit komutu yanıtlarını kabul eder. | 5 dk |
 | GitHub Copilot | PATH'te `gh.exe`. Etkin veya ayarlanan GitHub CLI hesabıyla `gh api copilot_internal/user --hostname github.com` çağırır; premium istek hakkı, kalan, sıfırlanma tarihi ve planı okur. Toplam zaman aşımı 20 saniyedir. | 10 dk |
-| Meshy | `MESHY_API_KEY` ortam değişkeni, ardından `%USERPROFILE%/.claude.json` → `mcpServers.meshy.env.MESHY_API_KEY`. `GET https://api.meshy.ai/openapi/v1/balance` çağırır. Kalan kredileri, aylık hak ayarlanmışsa yüzdeyi gösterir. | 10 dk |
+| Meshy | `MESHY_API_KEY` ortam değişkeni, ardından `%USERPROFILE%/.claude.json` → `mcpServers.meshy.env.MESHY_API_KEY`. `GET https://api.meshy.ai/openapi/v1/balance` çağırır. Kalan kredileri, aylık hak ayarlanmışsa veya API tarafından sağlanıyorsa yüzdeyi gösterir. | 10 dk |
 | Özel komut | Kullanıcı ayarlı çalıştırılabilir dosya ve argümanlar. Standart çıktıdaki JSON'u 30 saniye zaman aşımıyla okur. | Ayarlanan aralık (en az 1 dk) |
 
 **Gayriresmî uygulama. Değişebilen, belgelenmemiş uç noktaları kullanır.** Kotam sağlayıcılardan bağımsızdır. Ölçümlerin kullanılabilirliği sağlayıcıların API'lerine ve yerel araçlarına bağlıdır.
@@ -40,9 +40,13 @@ Telemetri veya hesap sunucusu yoktur. Kullanım verileri ve geçmiş bilgisayar�
 
 Ayarlar, limit ölçümlerinin yedi günlük geçmişi, bildirim durumu ve günlükler `%APPDATA%/Kotam/` altındadır. Ayar dosyası tepsi menüsünden açılabilir.
 
+## Güvenlik
+
+Ayar dosyası özel sağlayıcılar aracılığıyla komut çalıştırabilir. Alt süreçler kullanıcı ortamını devralır. Yalnız güvendiğiniz komutları ekleyin. Claude ve Meshy HTTP istekleri doğrudan TLS bağlantısı kullanır; ortam vekil sunucu ayarları devralınmaz.
+
 ## Ayarlar
 
-`%APPDATA%/Kotam/ayarlar.toml` ilk açılışta tüm ayarları ve İngilizce yorumlarıyla oluşturulur. Menüden yapılan değişikliklerde belgelenmiş ayarlar ve yorumlar korunur. Dosyayı elle düzenledikten sonra Kotam'ı yeniden başlatın. Arayüz Türkçe ve İngilizcedir. Ayar anahtarları Türkçe olarak korunmuştur.
+`%APPDATA%/Kotam/ayarlar.toml` ilk açılışta tüm ayarları ve İngilizce yorumlarıyla oluşturulur. Menüden yapılan değişikliklerde belgelenmiş ayarlar ve yorumlar korunur. Elle yapılan değişiklikler sonraki yenilemede uygulanır. Arayüz Türkçe ve İngilizcedir. Ayar anahtarları Türkçe olarak korunmuştur.
 
 | Anahtar | Anlamı |
 | --- | --- |
@@ -53,7 +57,7 @@ Ayarlar, limit ölçümlerinin yedi günlük geçmişi, bildirim durumu ve günl
 | `windows_ile_baslat` | Windows ile başlatma; tepsi menüsünden yönetilir. |
 | `copilot_gh_kullanici` | İsteğe bağlı GitHub CLI hesabı. Boşsa etkin hesap. |
 | `codex_hesap` | İsteğe bağlı CodexBar hesap kimliği. Boşsa otomatik seçim yapılır. Seçildiğinde hesapsız oturum yedeği kullanılmaz. |
-| `meshy_aylik_kredi` | Pozitif aylık kredi hakkı. Varsayılan 0, yüzde bildirimi olmadan yalnız kalan krediyi gösterir. |
+| `meshy_aylik_kredi` | Pozitif aylık kredi hakkı. Varsayılan 0, API aylık hakkını sağlıyorsa onu kullanır; aksi halde yalnız kalan krediyi gösterir. |
 | `[[ozel]]` | İsteğe bağlı özel sağlayıcılar (varsayılan yok). |
 
 ### Özel komutlar
@@ -64,7 +68,7 @@ Her komut `ad` (havuz adı), `komut` (çalıştırılabilir dosya ve ayrı argü
 {"plan":"Örnek","windows":[{"name":"Oturum","used_percent":25,"resets_at":"2026-12-24T01:00:00Z","length_minutes":300}],"warnings":[]}
 ```
 
-Tarih saat dilimi içeren ISO 8601 biçimindedir. Yüzde yoksa bilinmiyor kabul edilir; pencere uzunluğu veya sıfırlanma tarihi eksikse zaman işareti gizlenir. `{"claude": {...}, "codex": {...}}` gibi çok havuzlu nesne de desteklenir. Aynı havuz anahtarı için son ayarlanan özel kaynak önceliklidir.
+Tarih saat dilimi içeren ISO 8601 biçimindedir. Yüzde yoksa bilinmiyor kabul edilir; pencere uzunluğu veya sıfırlanma tarihi eksikse zaman işareti gizlenir. `{"claude": {...}, "codex": {...}}` gibi çok havuzlu nesne de desteklenir. Çakışan veya ayrılmış komut adlarına `ozel:` öneki ve gerekirse sayısal son ek verilir. Çok havuzlu çıktılar komuta özgü anahtar kullanır. En fazla 20 özel havuz gösterilir.
 
 `--json` destekleyen mevcut bir `limit.py` betiğini isteğe bağlı kullanmak için varsayılan `ozel = []` satırını aşağıdakiyle değiştirin.
 

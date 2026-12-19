@@ -2,6 +2,7 @@ use super::*;
 use crate::storage::CustomConfig;
 pub struct Custom {
     pub config: CustomConfig,
+    pub key: String,
     pub paths: Option<OsString>,
 }
 impl Custom {
@@ -11,7 +12,7 @@ impl Custom {
 }
 impl Provider for Custom {
     fn key(&self) -> &str {
-        &self.config.ad
+        &self.key
     }
     fn detect(&self) -> bool {
         self.program().is_some()
@@ -33,13 +34,22 @@ impl Provider for Custom {
 }
 fn parse(key: &str, text: &str, now: Time) -> Result<Vec<Pool>, Error> {
     let value: Value = serde_json::from_str(text).map_err(|_| Error::Invalid)?;
-    let mut map = value.as_object().ok_or(Error::Invalid)?.clone();
-    if map.contains_key("windows") {
-        map = serde_json::Map::from_iter([(key.to_owned(), value)]);
-    }
-    map.retain(|k, v| {
-        k != "kotam" && !k.starts_with('_') && v.is_object() && v["windows"].is_array()
-    });
+    let object = value.as_object().ok_or(Error::Invalid)?;
+    let map: serde_json::Map<String, Value> = if object.contains_key("windows") {
+        serde_json::Map::from_iter([(key.to_owned(), value)])
+    } else {
+        object
+            .iter()
+            .filter(|(k, v)| !k.trim().is_empty() && !k.starts_with('_') && v["windows"].is_array())
+            .take(CUSTOM_LIMIT)
+            .map(|(k, v)| {
+                (
+                    format!("ozel:{}:havuz:{}", key_component(key), key_component(k)),
+                    v.clone(),
+                )
+            })
+            .collect()
+    };
     if map.is_empty() {
         return Err(Error::Invalid);
     }
@@ -64,6 +74,7 @@ mod tests {
     fn only_explicit_configured_program() {
         let root = programs("custom", &["example.exe"]);
         let mut p = Custom {
+            key: "ozel:Example".into(),
             config: CustomConfig {
                 ad: "Example".into(),
                 komut: vec!["example.exe".into(), "--json".into()],
@@ -83,6 +94,32 @@ mod tests {
         );
         p.config.komut.clear();
         assert!(!p.detect());
+    }
+    #[test]
+    fn custom_keys_and_pool_limits() {
+        let c = Config {
+            ozel: ["claude", "Demo", "Demo", "", "ozel:Demo"]
+                .iter()
+                .map(|name| CustomConfig {
+                    ad: (*name).into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let keys: Vec<_> = custom_keys(&c).into_iter().map(|(_, key)| key).collect();
+        assert_eq!(
+            keys,
+            ["ozel:claude", "Demo", "ozel:Demo", "ozel:ozel%3ADemo"]
+        );
+        let map: serde_json::Map<String, Value> = (0..21)
+            .map(|n| (format!("pool-{n}"), serde_json::json!({"windows":[]})))
+            .collect();
+        let pools = parse("Demo", &Value::Object(map).to_string(), chrono::Utc::now()).unwrap();
+        assert_eq!(pools.len(), CUSTOM_LIMIT);
+        assert!(pools.iter().all(|p| p.key.starts_with("ozel:Demo:havuz:")));
+        let pools = parse("Demo", r#"{"claude":{"windows":[]}}"#, chrono::Utc::now()).unwrap();
+        assert_eq!(pools[0].key, "ozel:Demo:havuz:claude");
     }
     #[test]
     fn both_schemas_and_invalid() {

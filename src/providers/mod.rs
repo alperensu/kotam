@@ -22,12 +22,16 @@ pub enum Error {
     Timeout,
     Network,
     Http(u16),
+    RateLimited(Option<u64>),
+    OutputTooLarge,
     Login,
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Http(status) => write!(f, "HTTP {status}"),
+            Self::RateLimited(_) => f.write_str("HTTP 429"),
+            Self::OutputTooLarge => f.write_str("command output too large"),
             Self::Read => f.write_str("could not read cache"),
             Self::Invalid => f.write_str("invalid data"),
             Self::Process => f.write_str("command failed"),
@@ -40,6 +44,9 @@ impl std::fmt::Display for Error {
 
 pub trait Io: Send + Sync {
     fn get(&self, url: &str, headers: &[(&str, &str)], timeout: Duration) -> Result<Value, Error>;
+    fn run_agy(&self, program: &Path, args: &[&str], timeout: Duration) -> Result<String, Error> {
+        self.run(program, args, &[], timeout)
+    }
     fn run(
         &self,
         program: &Path,
@@ -64,6 +71,15 @@ impl Io for NativeIo {
         }
         let mut response = req.call().map_err(|_| Error::Network)?;
         let status = response.status().as_u16();
+        if status == 429 {
+            return Err(Error::RateLimited(
+                response
+                    .headers()
+                    .get("Retry-After")
+                    .and_then(|h| h.to_str().ok())
+                    .and_then(|s| s.parse().ok()),
+            ));
+        }
         if status != 200 {
             return Err(Error::Http(status));
         }
@@ -75,6 +91,9 @@ impl Io for NativeIo {
             .map_err(|_| Error::Invalid)?;
         serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)
     }
+    fn run_agy(&self, program: &Path, args: &[&str], timeout: Duration) -> Result<String, Error> {
+        crate::fetch::run_command(program, args, &[], timeout, true)
+    }
     fn run(
         &self,
         program: &Path,
@@ -82,7 +101,7 @@ impl Io for NativeIo {
         env: &[(&str, Option<&str>)],
         timeout: Duration,
     ) -> Result<String, Error> {
-        crate::fetch::run_command(program, args, env, timeout)
+        crate::fetch::run_command(program, args, env, timeout, false)
     }
 }
 
@@ -100,11 +119,19 @@ pub fn unknown(key: &str, warning: impl ToString) -> Pool {
         ..Default::default()
     }
 }
-fn read_json(path: &Path) -> Result<Value, Error> {
-    serde_json::from_reader(std::io::BufReader::new(
-        std::fs::File::open(path).map_err(|_| Error::Read)?,
-    ))
-    .map_err(|_| Error::Invalid)
+pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Error> {
+    use std::io::Read;
+    const LIMIT: u64 = 32 * 1024 * 1024;
+    let file = std::fs::File::open(path).map_err(|_| Error::Read)?;
+    if file.metadata().map_err(|_| Error::Read)?.len() > LIMIT {
+        return Err(Error::Invalid);
+    }
+    let mut reader = std::io::BufReader::new(file.take(LIMIT + 1));
+    let result = serde_json::from_reader(&mut reader).map_err(|_| Error::Invalid)?;
+    if reader.get_ref().limit() == 0 {
+        return Err(Error::Invalid);
+    }
+    Ok(result)
 }
 fn percent(value: &Value) -> Option<f64> {
     value.as_f64().filter(|n| (0.0..=100.0).contains(n))
@@ -142,7 +169,7 @@ fn window(name: String, used: Option<f64>, reset: Option<Time>) -> Window {
         ..Default::default()
     }
 }
-fn reject_all_zero(pool: &mut Pool) {
+pub(crate) fn reject_all_zero(pool: &mut Pool) {
     if pool.windows.iter().all(|w| w.used == Some(0.0)) {
         for w in &mut pool.windows {
             w.unknown = true;
@@ -171,6 +198,50 @@ fn full_program(name: &str, paths: Option<OsString>) -> Option<PathBuf> {
     })
 }
 
+pub const CUSTOM_LIMIT: usize = 20;
+pub fn limit_custom_pools(pools: &mut Vec<Pool>) {
+    let mut custom_count = 0;
+    pools.retain(|p| {
+        if !crate::model::KNOWN.contains(&p.key.as_str()) {
+            custom_count += 1;
+            custom_count <= CUSTOM_LIMIT
+        } else {
+            true
+        }
+    });
+}
+pub fn custom_keys(config: &Config) -> Vec<(&crate::storage::CustomConfig, String)> {
+    let mut used = std::collections::HashSet::new();
+    let mut result = Vec::new();
+    for c in config
+        .ozel
+        .iter()
+        .filter(|c| !c.ad.trim().is_empty())
+        .take(CUSTOM_LIMIT)
+    {
+        let name = c.ad.trim();
+        let reserved = crate::model::KNOWN.contains(&name)
+            || name == "kotam"
+            || name.starts_with("ozel:")
+            || name.starts_with('_');
+        let base = format!("ozel:{}", key_component(name));
+        let mut key = if reserved || used.contains(name) {
+            base.clone()
+        } else {
+            name.to_owned()
+        };
+        let mut count = 2;
+        while !used.insert(key.clone()) {
+            key = format!("{base}:{count}");
+            count += 1;
+        }
+        result.push((c, key));
+    }
+    result
+}
+fn key_component(name: &str) -> String {
+    name.replace('%', "%25").replace(':', "%3A")
+}
 pub fn sources(config: &Config) -> Vec<Box<dyn Provider>> {
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("C:/"));
     let codex_home = std::env::var_os("CODEX_HOME")
@@ -184,10 +255,12 @@ pub fn sources(config: &Config) -> Vec<Box<dyn Provider>> {
                 .unwrap_or_default()
                 .join("CodexBar/codex-accounts/snapshots.json"),
             account: config.codex_hesap.clone(),
+            cache: codex::SessionCache::default(),
         }),
         Box::new(agy::Agy {
             local: std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
             paths: std::env::var_os("PATH"),
+            disabled: false,
         }),
         Box::new(copilot::Copilot {
             paths: std::env::var_os("PATH"),
@@ -195,22 +268,16 @@ pub fn sources(config: &Config) -> Vec<Box<dyn Provider>> {
         }),
         Box::new(meshy::Meshy {
             cache: home.join(".claude.json"),
-            key: std::env::var("MESHY_API_KEY").ok(),
             monthly: config.meshy_aylik_kredi,
         }),
     ];
-    sources.extend(
-        config
-            .ozel
-            .iter()
-            .filter(|c| !c.ad.trim().is_empty() && c.ad != "kotam")
-            .map(|c| {
-                Box::new(custom::Custom {
-                    config: c.clone(),
-                    paths: std::env::var_os("PATH"),
-                }) as Box<dyn Provider>
-            }),
-    );
+    sources.extend(custom_keys(config).into_iter().map(|(c, key)| {
+        Box::new(custom::Custom {
+            config: c.clone(),
+            key,
+            paths: std::env::var_os("PATH"),
+        }) as Box<dyn Provider>
+    }));
     sources
 }
 
@@ -294,6 +361,17 @@ mod fixtures {
         root
     }
     #[test]
+    fn json_size_limit() {
+        let root = programs("json-limit", &[]);
+        let path = root.join("big.json");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(32 * 1024 * 1024 + 1).unwrap();
+        drop(file);
+        assert_eq!(read_json::<Value>(&path), Err(Error::Invalid));
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+    #[test]
     fn path_detection_and_error_display() {
         let root = programs("path", &["fake.exe"]);
         assert!(full_program("fake", Some(root.as_os_str().into())).is_some());
@@ -312,7 +390,7 @@ mod fixtures {
             assert!(!format!("{e:?}").contains("test-token"));
         }
         assert_eq!(
-            read_json(Path::new("tests/ornekler/malformed.json")),
+            read_json::<Value>(Path::new("tests/ornekler/malformed.json")),
             Err(Error::Invalid)
         );
     }

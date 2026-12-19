@@ -11,8 +11,12 @@ use windows::{
     Win32::{
         Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0},
         System::{
+            Diagnostics::ToolHelp::*,
             JobObjects::*,
-            Threading::{CREATE_NO_WINDOW, WaitForSingleObject},
+            Threading::{
+                CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenThread, ResumeThread,
+                THREAD_SUSPEND_RESUME, WaitForSingleObject,
+            },
         },
     },
     core::PCWSTR,
@@ -43,11 +47,42 @@ impl Drop for Job {
     }
 }
 
+fn resume_primary(pid: u32) -> Result<(), Error> {
+    unsafe {
+        let snapshot =
+            CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0).map_err(|_| Error::Process)?;
+        let mut entry = THREADENTRY32 {
+            dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+            ..Default::default()
+        };
+        let mut valid = Thread32First(snapshot, &mut entry).is_ok();
+        let mut thread = None;
+        while valid {
+            if entry.th32OwnerProcessID == pid {
+                thread = Some(entry.th32ThreadID);
+                break;
+            }
+            entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+            valid = Thread32Next(snapshot, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(snapshot);
+        let handle = OpenThread(THREAD_SUSPEND_RESUME, false, thread.ok_or(Error::Process)?)
+            .map_err(|_| Error::Process)?;
+        let result = ResumeThread(handle);
+        let _ = CloseHandle(handle);
+        if result != 1 {
+            return Err(Error::Process);
+        }
+        Ok(())
+    }
+}
+
 pub fn run_command(
     program: &Path,
     args: &[&str],
     env: &[(&str, Option<&str>)],
     timeout: Duration,
+    allow_nonzero: bool,
 ) -> Result<String, Error> {
     let job = Job::new().map_err(|_| Error::Process)?;
     let start = Instant::now();
@@ -65,14 +100,16 @@ pub fn run_command(
         command.current_dir(home);
     }
     let mut child = command
-        .creation_flags(CREATE_NO_WINDOW.0)
+        .creation_flags(CREATE_NO_WINDOW.0 | CREATE_SUSPENDED.0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| Error::Process)?;
     let process = HANDLE(child.as_raw_handle());
-    if unsafe { AssignProcessToJobObject(job.0, process) }.is_err() {
+    if unsafe { AssignProcessToJobObject(job.0, process) }.is_err()
+        || resume_primary(child.id()).is_err()
+    {
         let _ = child.kill();
         let _ = child.wait();
         return Err(Error::Process);
@@ -84,21 +121,68 @@ pub fn run_command(
         let read = stdout.take(4 * 1024 * 1024 + 1).read_to_end(&mut out);
         let _ = tx.send(read.map(|_| out));
     });
+    let bytes = match rx.recv_timeout(timeout.saturating_sub(start.elapsed())) {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => return Err(Error::Process),
+        Err(_) => return Err(Error::Timeout),
+    };
+    if bytes.len() > 4 * 1024 * 1024 {
+        return Err(Error::OutputTooLarge);
+    }
     let remaining = timeout.saturating_sub(start.elapsed());
-    if unsafe { WaitForSingleObject(process, remaining.as_millis() as u32) } != WAIT_OBJECT_0 {
-        drop(job);
-        let _ = child.wait();
+    if unsafe {
+        WaitForSingleObject(
+            process,
+            remaining.as_millis().min(u32::MAX as u128 - 1) as u32,
+        )
+    } != WAIT_OBJECT_0
+    {
         return Err(Error::Timeout);
     }
-    if !child.wait().map_err(|_| Error::Process)?.success() {
+    if !child.wait().map_err(|_| Error::Process)?.success() && !allow_nonzero {
         return Err(Error::Process);
     }
-    let bytes = rx
-        .recv_timeout(timeout.saturating_sub(start.elapsed()))
-        .map_err(|_| Error::Timeout)?
-        .map_err(|_| Error::Process)?;
-    if bytes.len() > 4 * 1024 * 1024 {
-        return Err(Error::Invalid);
-    }
     String::from_utf8(bytes).map_err(|_| Error::Invalid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn suspended_command_output_limits_and_exit_status() {
+        let program = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap())
+            .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        let timeout = Duration::from_secs(15);
+        let run = |script, allow_nonzero| {
+            run_command(
+                &program,
+                &["-NoProfile", "-NonInteractive", "-Command", script],
+                &[],
+                timeout,
+                allow_nonzero,
+            )
+        };
+        assert_eq!(run("Write-Output 7", false).unwrap().trim(), "7");
+        assert_eq!(run("Write-Output 7; exit 9", false), Err(Error::Process));
+        assert_eq!(run("Write-Output 7; exit 9", true).unwrap().trim(), "7");
+        assert_eq!(
+            run("[Console]::Write(('x' * 4194305))", false),
+            Err(Error::OutputTooLarge)
+        );
+        assert_eq!(
+            run_command(
+                &program,
+                &[
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Start-Sleep -Seconds 3"
+                ],
+                &[],
+                Duration::from_millis(200),
+                false,
+            ),
+            Err(Error::Timeout)
+        );
+    }
 }

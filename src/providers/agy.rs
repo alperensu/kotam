@@ -3,6 +3,7 @@ use super::*;
 pub struct Agy {
     pub local: Option<PathBuf>,
     pub paths: Option<OsString>,
+    pub disabled: bool,
 }
 impl Agy {
     fn program(&self) -> Option<PathBuf> {
@@ -18,39 +19,44 @@ impl Provider for Agy {
         "antigravity"
     }
     fn detect(&self) -> bool {
-        self.program().is_some()
+        self.disabled || self.program().is_some()
     }
     fn interval(&self) -> Duration {
         Duration::from_secs(300)
     }
     fn read(&mut self, io: &dyn Io, now: Time) -> Vec<Pool> {
+        const WARNING: &str = "agy /usage was not handled as a command";
+        if self.disabled {
+            return vec![unknown(self.key(), WARNING)];
+        }
         let result = self
             .program()
             .ok_or(Error::Process)
             .and_then(|exe| {
-                io.run(
+                io.run_agy(
                     &exe,
                     &["-p", "/usage", "--output-format", "json"],
-                    &[],
                     Duration::from_secs(30),
                 )
             })
             .and_then(|text| serde_json::from_str(&text).map_err(|_| Error::Invalid));
-        vec![match result {
+        let pool = match result {
             Ok(data) => parse(&data, now),
             Err(e) => unknown(self.key(), e),
-        }]
+        };
+        self.disabled = pool.warnings.iter().any(|w| w == WARNING);
+        vec![pool]
     }
 }
 fn parse(data: &Value, now: Time) -> Pool {
-    if data["status"] != "SUCCESS" {
-        return unknown("antigravity", "agy /usage did not return SUCCESS");
-    }
-    if data["command"]["name"] != "usage"
+    if (data["status"] == "SUCCESS" && data["command"]["name"] != "usage")
         || data["num_turns"].as_f64().unwrap_or_default() > 0.0
         || data["usage"]["total_tokens"].as_f64().unwrap_or_default() > 0.0
     {
         return unknown("antigravity", "agy /usage was not handled as a command");
+    }
+    if data["status"] != "SUCCESS" {
+        return unknown("antigravity", "agy /usage did not return SUCCESS");
     }
     let mut pool = Pool {
         key: "antigravity".into(),
@@ -70,12 +76,13 @@ fn parse(data: &Value, now: Time) -> Pool {
             .into_iter()
             .flatten()
             .filter(|g| g["name"] == group_name)
+            .rev()
         {
             if let Some(b) = group["buckets"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .find(|b| b["id"] == id)
+                .rfind(|b| b["id"] == id)
                 && let Some(rem) = b["remaining_fraction"]
                     .as_f64()
                     .filter(|n| (0.0..=1.0).contains(n))
@@ -108,6 +115,7 @@ mod tests {
         let root = programs("agy", &["agy.exe"]);
         let mut p = Agy {
             local: None,
+            disabled: false,
             paths: Some(root.into_os_string()),
         };
         assert!(p.detect());
@@ -130,10 +138,29 @@ mod tests {
         assert!(
             !Agy {
                 local: None,
+                disabled: false,
                 paths: None
             }
             .detect()
         );
+    }
+    #[test]
+    fn model_response_stops_session_calls() {
+        let root = programs("agy-disabled", &["agy.exe"]);
+        let mut p = Agy {
+            local: None,
+            paths: Some(root.into_os_string()),
+            disabled: false,
+        };
+        let fake = Fake::new([Reply::Command {
+            args: &["-p", "/usage", "--output-format", "json"],
+            token: None,
+            result: Ok(r#"{"status":"SUCCESS","command":{"name":"usage"},"num_turns":1}"#.into()),
+        }]);
+        let now = chrono::Utc::now();
+        let first = p.read(&fake, now);
+        assert!(p.disabled);
+        assert_eq!(p.read(&fake, now)[0].warnings, first[0].warnings);
     }
     #[test]
     fn parse_and_reject_model_response() {

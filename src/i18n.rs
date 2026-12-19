@@ -37,7 +37,10 @@ impl Lang {
         }
     }
     pub fn duration(self, seconds: i64) -> String {
-        let minutes = seconds.max(0) / 60;
+        if seconds < 60 {
+            return self.pair("1 dk'dan az", "<1m").into();
+        }
+        let minutes = seconds / 60;
         let (days, hours, mins) = (minutes / 1440, minutes / 60 % 24, minutes % 60);
         let day = self.pair(" gün", "d");
         let hour = self.pair(" sa", "h");
@@ -61,7 +64,7 @@ impl Lang {
     pub fn reset_label(self, t: Time, now: Time) -> String {
         let local = t.with_timezone(&Local);
         if (t - now).num_seconds() < 86400 {
-            return clock(t);
+            return format!("{} · {}", clock(t), self.duration((t - now).num_seconds()));
         }
         let months = match self {
             Self::Tr => [
@@ -81,6 +84,18 @@ impl Lang {
 }
 pub fn t(key: &str) -> &'static str {
     let (tr, en) = match key {
+        "settings_corrupt" => (
+            "Ayarlar okunamadı; bozuk dosya yedeklendi, varsayılanlar kullanılıyor.",
+            "Settings could not be read; backed up the invalid file and using defaults.",
+        ),
+        "empty_custom" => (
+            "Boş adlı özel sağlayıcı reddedildi.",
+            "Custom provider with an empty name was rejected.",
+        ),
+        "custom_limit" => (
+            "En fazla 20 özel havuz desteklenir.",
+            "Up to 20 custom pools are supported.",
+        ),
         "open" => ("Ayrıntıları aç", "Open details"),
         "refresh_now" => ("Şimdi yenile", "Refresh now"),
         "tray" => ("Tepside gösterilenler", "Shown in tray"),
@@ -190,7 +205,11 @@ pub fn extra(used: f64) -> String {
 }
 pub fn reset(t: Time, now: Time) -> String {
     let span = duration((t - now).num_seconds());
-    let date = reset_label(t, now);
+    let date = if (t - now).num_seconds() < 86400 {
+        clock(t)
+    } else {
+        reset_label(t, now)
+    };
     match current() {
         Lang::Tr => format!("Sıfırlanma {span} sonra · {date}"),
         Lang::En => format!("Resets in {span} · {date}"),
@@ -235,6 +254,18 @@ pub fn notice(label: &str, threshold: Option<u32>) -> String {
 }
 pub fn warning(s: &str) -> String {
     let lower = s.to_ascii_lowercase();
+    if let Some(minutes) = lower
+        .strip_prefix("claude rate limited; retry in ")
+        .and_then(|s| s.strip_suffix(" min"))
+        .and_then(|s| s.parse::<u64>().ok())
+    {
+        return match current() {
+            Lang::Tr => {
+                format!("Claude hız sınırına takıldı; {minutes} dk sonra yeniden denenecek")
+            }
+            Lang::En => format!("Claude rate limited; retry in {minutes} min"),
+        };
+    }
     let pair = if lower.contains("active account not verified") {
         (
             "Etkin hesap doğrulanamadı; oturum ölçümü kullanılıyor",
@@ -313,8 +344,8 @@ pub fn warning(s: &str) -> String {
         )
     } else if lower.contains("agy /usage was not handled") {
         (
-            "Antigravity /usage komutunu tanımadı",
-            "Antigravity did not handle /usage as a command",
+            "agy /usage komutu model istemi olarak işlendi; kotayı korumak için durduruldu",
+            "agy /usage was handled as a model prompt; stopped to protect quota",
         )
     } else if lower.contains("agy /usage returned no known") {
         (
@@ -342,6 +373,8 @@ pub fn warning(s: &str) -> String {
         ("GitHub CLI bulunamadı", "GitHub CLI not found")
     } else if lower == "invalid data" {
         ("Geçersiz veri", "Invalid data")
+    } else if lower == "command output too large" {
+        ("Komut çıktısı çok büyük", "Command output too large")
     } else if lower == "command failed" {
         ("Komut başarısız", "Command failed")
     } else if lower == "request timed out" {
@@ -399,6 +432,8 @@ mod tests {
         assert_eq!(select("otomatik", 0x0409), Lang::En);
         assert_eq!(select("en", 0x041f), Lang::En);
         assert_eq!(select("tr", 0x0409), Lang::Tr);
+        assert_eq!(Lang::Tr.duration(59), "1 dk'dan az");
+        assert_eq!(Lang::En.duration(59), "<1m");
         assert_eq!(Lang::Tr.duration(11160), "3 sa 6 dk");
         assert_eq!(Lang::En.duration(11160), "3h 6m");
         let now = "2026-12-19T20:00:00Z".parse().unwrap();

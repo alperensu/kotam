@@ -229,7 +229,7 @@ pub fn icon(fonts: &mut Fonts, p: &Pool, now: Time, initial: bool, size: u32) ->
         let label = if initial {
             "…".into()
         } else if unlimited {
-            "∞".into()
+            i18n::t("unlimited").into()
         } else if let Some(balance) = credit_balance {
             credit_icon_label(balance)
         } else {
@@ -347,8 +347,6 @@ impl Draw<'_> {
                     path.move_to(x, y)
                 }
                 connected = true;
-            } else {
-                connected = false;
             }
         }
         if let Some(path) = path.finish() {
@@ -481,7 +479,7 @@ impl Draw<'_> {
             self.graph(&trend, y);
             let current = p.narrowest(now).and_then(|w| w.left(now));
             self.right(
-                &current.map_or_else(|| "?".into(), i18n::tooltip_percent),
+                &current.map_or_else(|| i18n::t("unlimited").into(), i18n::tooltip_percent),
                 352.0,
                 y + 5.0,
                 12.0,
@@ -498,7 +496,12 @@ impl Draw<'_> {
             .observed
             .map(|t| (now - t).num_seconds().max(0) as f64 / 60.0)
             .or(p.age)
-            .filter(|a| *a > 10.0 || p.warnings.iter().any(|w| w == "HTTP 429"))
+            .filter(|a| {
+                *a > 10.0
+                    || p.warnings
+                        .iter()
+                        .any(|w| w.starts_with("Claude rate limited;"))
+            })
         {
             y += 8.0;
             self.text(&i18n::age(age), 28.0, y, 12.0, 400.0, FAINT);

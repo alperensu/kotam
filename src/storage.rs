@@ -5,11 +5,11 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub dil: String,
@@ -21,12 +21,24 @@ pub struct Config {
     pub tepside: Vec<String>,
     pub bildirimler: bool,
     pub windows_ile_baslat: bool,
+    #[serde(skip)]
+    pub warnings: Vec<&'static str>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CustomConfig {
     pub ad: String,
     pub komut: Vec<String>,
     pub aralik_dk: u32,
+}
+impl Default for CustomConfig {
+    fn default() -> Self {
+        Self {
+            ad: String::new(),
+            komut: Vec::new(),
+            aralik_dk: 5,
+        }
+    }
 }
 impl Default for Config {
     fn default() -> Self {
@@ -40,6 +52,7 @@ impl Default for Config {
             tepside: model::KNOWN.iter().map(|s| (*s).into()).collect(),
             bildirimler: true,
             windows_ile_baslat: false,
+            warnings: Vec::new(),
         }
     }
 }
@@ -81,7 +94,7 @@ copilot_gh_kullanici = {}
 # CodexBar account ID; empty uses automatic selection.
 codex_hesap = {}
 
-# Monthly Meshy credit allowance; 0 shows only the remaining credits.
+# Monthly Meshy credit allowance; 0 uses the API allowance when available.
 meshy_aylik_kredi = {}
 
 # Custom commands. Example (replace ozel = [] when adding a command):
@@ -131,8 +144,28 @@ impl Storage {
     fn load_config_with(&self, detect: impl FnOnce(&Config) -> Vec<String>) -> Result<Config> {
         let path = self.settings();
         let exists = path.exists();
+        let mut recovered = false;
         let mut c: Config = if exists {
-            toml::from_str(&fs::read_to_string(&path)?)?
+            let bytes = fs::read(&path)?;
+            match std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(|text| toml::from_str(text.trim_start_matches('\u{feff}')).ok())
+            {
+                Some(c) => c,
+                None => {
+                    let backup = self.dir.join(format!(
+                        "ayarlar.toml.bozuk-{}",
+                        chrono::Utc::now().format("%Y%m%dT%H%M%S%.9fZ")
+                    ));
+                    fs::rename(&path, backup)?;
+                    self.log("Ayarlar okunamadı; yedeklendi");
+                    recovered = true;
+                    Config {
+                        warnings: vec!["settings_corrupt"],
+                        ..Default::default()
+                    }
+                }
+            }
         } else {
             let mut c = Config::default();
             c.select_initial_tray(&detect(&c));
@@ -144,11 +177,46 @@ impl Storage {
         if ![2, 5, 10, 15].contains(&c.aralik_dk) {
             c.aralik_dk = 5;
         }
+        // Existing unqualified selections of configured custom commands are migrated.
+        let custom: Vec<_> = crate::providers::custom_keys(&c)
+            .into_iter()
+            .map(|(c, key)| (c.ad.clone(), key))
+            .collect();
+        for key in &mut c.tepside {
+            if !model::KNOWN.contains(&key.as_str())
+                && let Some((_, replacement)) = custom.iter().find(|(ad, _)| ad == key)
+            {
+                *key = replacement.clone();
+            }
+        }
         let mut seen = std::collections::HashSet::new();
         c.tepside.retain(|key| seen.insert(key.clone()));
-        if !exists {
+        if c.ozel.iter().any(|custom| custom.ad.trim().is_empty()) {
+            c.warnings.push("empty_custom");
+            self.log("Boş özel sağlayıcı adı reddedildi");
+        }
+        if c.ozel
+            .iter()
+            .filter(|custom| !custom.ad.trim().is_empty())
+            .count()
+            > 20
+        {
+            c.warnings.push("custom_limit");
+        }
+        if !exists || recovered {
             self.save_config(&c)?;
         }
+        Ok(c)
+    }
+    pub fn config_modified(&self) -> Option<std::time::SystemTime> {
+        fs::metadata(self.settings())
+            .and_then(|m| m.modified())
+            .ok()
+    }
+    pub fn change_config(&self, change: impl FnOnce(&mut Config)) -> Result<Config> {
+        let mut c = self.load_config()?;
+        change(&mut c);
+        self.save_config(&c)?;
         Ok(c)
     }
     pub fn save_config(&self, c: &Config) -> Result<()> {
@@ -218,8 +286,17 @@ impl Storage {
             .collect();
         let mut f = fs::OpenOptions::new()
             .append(true)
+            .read(true)
             .create(true)
             .open(self.history_path())?;
+        if !entries.is_empty() && f.metadata()?.len() > 0 {
+            f.seek(SeekFrom::End(-1))?;
+            let mut last = [0];
+            f.read_exact(&mut last)?;
+            if last[0] != b'\n' {
+                f.write_all(b"\n")?;
+            }
+        }
         for h in &entries {
             serde_json::to_writer(&mut f, h)?;
             f.write_all(b"\n")?;
@@ -227,9 +304,8 @@ impl Storage {
         Ok(entries)
     }
     pub fn load_notices(&self) -> Notices {
-        fs::read(self.dir.join("bildirimler.json"))
+        crate::providers::read_json(&self.dir.join("bildirimler.json"))
             .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default()
     }
     pub fn save_notices(&self, n: &Notices) -> Result<()> {
@@ -261,8 +337,8 @@ fn read_history(path: &Path) -> impl Iterator<Item = History> {
     fs::File::open(path)
         .ok()
         .into_iter()
-        .flat_map(|f| BufReader::new(f).lines().map_while(Result::ok))
-        .filter_map(|s| serde_json::from_str(&s).ok())
+        .flat_map(|f| BufReader::new(f).split(b'\n').map_while(Result::ok))
+        .filter_map(|s| serde_json::from_slice(&s).ok())
 }
 pub fn trend(history: &[History], pool: &str, now: Time) -> Vec<(f64, Option<f64>)> {
     let mut grouped = BTreeMap::<Time, Option<f64>>::new();
@@ -296,6 +372,16 @@ struct NoticeState {
     below20: bool,
     below10: bool,
 }
+fn window_role<'a>(pool: &str, name: &'a str) -> &'a str {
+    if pool == "codex" {
+        for role in ["primary", "weekly"] {
+            if name == role || name.starts_with(&format!("{role} (")) {
+                return role;
+            }
+        }
+    }
+    name
+}
 impl Notices {
     pub fn update(&mut self, s: &Snapshot, now: Time, enabled: bool) -> Vec<String> {
         let mut messages = Vec::new();
@@ -303,12 +389,19 @@ impl Notices {
             for w in &p.windows {
                 let Some(left) = w.left(now) else { continue };
                 let used = 100.0 - left;
-                let state = self
-                    .states
-                    .entry(p.key.clone())
-                    .or_default()
-                    .entry(w.name.clone())
-                    .or_default();
+                let role = window_role(&p.key, &w.name);
+                let states = self.states.entry(p.key.clone()).or_default();
+                // Migrate old Codex keys that included the variable duration.
+                if !states.contains_key(role)
+                    && let Some(old) = states
+                        .keys()
+                        .find(|k| window_role(&p.key, k) == role)
+                        .cloned()
+                    && let Some(state) = states.remove(&old)
+                {
+                    states.insert(role.into(), state);
+                }
+                let state = states.entry(role.into()).or_default();
                 let reset_advanced = state.reset.zip(w.reset).is_some_and(|(a, b)| b > a);
                 let label = format!("{} {}", model::short_name(&p.key), w.label());
                 let usage_dropped = state.used.is_some_and(|old| old - used >= 5.0);
@@ -318,6 +411,12 @@ impl Notices {
                     }
                     state.below10 = false;
                     state.below20 = false;
+                }
+                if left >= 30.0 {
+                    state.below20 = false;
+                }
+                if left >= 20.0 {
+                    state.below10 = false;
                 }
                 if left < 20.0 && !state.below20 {
                     if enabled {
@@ -343,6 +442,111 @@ impl Notices {
 mod tests {
     use super::*;
     use crate::model::{Pool, Window};
+    #[test]
+    fn config_bom_recovery_and_disk_merge() {
+        let dir =
+            PathBuf::from("target").join(format!("test-config-recovery-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = Storage { dir };
+        fs::write(store.settings(), "\u{feff}tepside = [\"codex\", \"claude\", \"codex\"]\naralik_dk = 10\n[[ozel]]\nad = \"Demo\"\n").unwrap();
+        let c = store.load_config_with(|_| unreachable!()).unwrap();
+        assert_eq!(c.tepside, ["codex", "claude"]);
+        assert_eq!(c.ozel[0].aralik_dk, 5);
+        fs::write(
+            store.settings(),
+            "dil = \"en\"\ncodex_hesap = \"account\"\n",
+        )
+        .unwrap();
+        let c = store.change_config(|c| c.bildirimler = false).unwrap();
+        assert_eq!(c.dil, "en");
+        assert_eq!(c.codex_hesap.as_deref(), Some("account"));
+        assert!(
+            !store
+                .load_config_with(|_| unreachable!())
+                .unwrap()
+                .bildirimler
+        );
+        let bad = b"aralik_dk = \"five\"";
+        fs::write(store.settings(), bad).unwrap();
+        let c = store.load_config_with(|_| unreachable!()).unwrap();
+        assert_eq!(c.aralik_dk, 5);
+        assert!(c.warnings.contains(&"settings_corrupt"));
+        let backup = fs::read_dir(&store.dir)
+            .unwrap()
+            .flatten()
+            .find(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("ayarlar.toml.bozuk-")
+            })
+            .unwrap()
+            .path();
+        assert_eq!(fs::read(&backup).unwrap(), bad);
+        assert!(
+            store
+                .load_config_with(|_| unreachable!())
+                .unwrap()
+                .warnings
+                .is_empty()
+        );
+        for path in [backup, store.settings(), store.dir.join("kotam.log")] {
+            fs::remove_file(path).unwrap();
+        }
+        fs::remove_dir(store.dir).unwrap();
+    }
+    #[test]
+    fn stable_notification_role_and_hysteresis() {
+        let now = chrono::Utc::now();
+        let mut s = model::parse(
+            r#"{"codex":{"windows":[{"name":"primary","used_percent":95}]}}"#,
+            now,
+        )
+        .unwrap();
+        let mut n = Notices::default();
+        assert_eq!(n.update(&s, now, true).len(), 2);
+        s.pools[1].windows[0].name = "primary (5-hour)".into();
+        assert!(n.update(&s, now, true).is_empty());
+        s.pools[1].windows[0].used = Some(75.0);
+        assert!(n.update(&s, now, true).is_empty());
+        s.pools[1].windows[0].used = Some(95.0);
+        assert_eq!(n.update(&s, now, true).len(), 1);
+        s.pools[1].windows[0].used = Some(65.0);
+        assert!(n.update(&s, now, true).is_empty());
+        s.pools[1].windows[0].used = Some(95.0);
+        assert_eq!(n.update(&s, now, true).len(), 2);
+    }
+    #[test]
+    fn history_corrupt_utf8_and_partial_tail() {
+        let dir =
+            PathBuf::from("target").join(format!("test-history-repair-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = Storage { dir };
+        let now = chrono::Utc::now();
+        let s = model::parse(
+            r#"{"claude":{"windows":[{"name":"test","used_percent":5}]}}"#,
+            now,
+        )
+        .unwrap();
+        store.append(&s, now).unwrap();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(store.history_path())
+            .unwrap()
+            .write_all(b"\xff\n{")
+            .unwrap();
+        store.append(&s, now).unwrap();
+        assert_eq!(store.history(now).len(), 2);
+        store.prune(now).unwrap();
+        assert_eq!(
+            fs::read_to_string(store.history_path())
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
+        fs::remove_file(store.history_path()).unwrap();
+        fs::remove_dir(store.dir).unwrap();
+    }
     #[test]
     fn public_config_roundtrip_and_old_keys() {
         let default = Config::default();

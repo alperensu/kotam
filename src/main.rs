@@ -14,7 +14,7 @@ use model::{Pool, Snapshot};
 use panel::Panel;
 use render::Fonts;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     path::PathBuf,
     sync::mpsc::{self, Sender},
     time::Instant,
@@ -43,7 +43,7 @@ const WAKE: u32 = WM_APP + 1;
 enum Event {
     Menu(MenuId),
     Tray(POINT),
-    Fetched(usize, Box<dyn providers::Provider>, Vec<Pool>),
+    Fetched(u64, Box<dyn providers::Provider>, Vec<Pool>),
 }
 fn send(tx: &Sender<Event>, thread: u32, event: Event) {
     if tx.send(event).is_ok() {
@@ -137,11 +137,8 @@ impl Menus {
         for key in model::KNOWN {
             m.add_pool(key, c)?;
         }
-        for key in &c.tepside {
-            m.add_pool(key, c)?;
-        }
-        for custom in &c.ozel {
-            m.add_pool(&custom.ad, c)?;
+        for (_, key) in providers::custom_keys(c) {
+            m.add_pool(&key, c)?;
         }
         Ok(m)
     }
@@ -157,6 +154,24 @@ impl Menus {
             self.pools.insert(key.into(), item);
         }
         Ok(())
+    }
+    fn sync_pools(&mut self, pools: &[Pool], c: &Config) {
+        let keys: HashSet<_> = model::KNOWN
+            .into_iter()
+            .map(str::to_owned)
+            .chain(pools.iter().map(|p| p.key.clone()))
+            .collect();
+        self.pools.retain(|key, item| {
+            if keys.contains(key) {
+                true
+            } else {
+                let _ = self.pool_menu.remove(item);
+                false
+            }
+        });
+        for p in pools {
+            let _ = self.add_pool(&p.key, c);
+        }
     }
     fn sync(&self, c: &Config) {
         self.open.set_text(i18n::t("open"));
@@ -185,13 +200,34 @@ impl Menus {
         self.auto.set_checked(c.windows_ile_baslat);
     }
 }
-fn guid(key: &str) -> u128 {
+fn guid_for(path: &std::path::Path, key: &str) -> u128 {
+    use std::os::windows::ffi::OsStrExt;
     let mut hash = 0xcbf29ce484222325u64;
-    for b in key.bytes() {
+    for b in path
+        .as_os_str()
+        .encode_wide()
+        .flat_map(u16::to_le_bytes)
+        .chain([0, 0])
+        .chain(key.bytes())
+    {
         hash ^= u64::from(b);
         hash = hash.wrapping_mul(0x100000001b3);
     }
     (0x6b6f74616d2d4c8au128 << 64) | hash as u128
+}
+fn guid(key: &str) -> Option<u128> {
+    Some(guid_for(&std::env::current_exe().ok()?, key))
+}
+fn message_box(message: &str) {
+    let wide: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        MessageBoxW(
+            None,
+            windows::core::PCWSTR(wide.as_ptr()),
+            windows::core::w!("Kotam"),
+            MB_OK | MB_ICONWARNING,
+        );
+    }
 }
 fn cursor() -> POINT {
     let mut p = POINT::default();
@@ -201,11 +237,15 @@ fn cursor() -> POINT {
     p
 }
 fn balloon(tray: &TrayIcon, key: &str, message: &str) {
+    let Some(guid) = guid(key) else {
+        message_box(message);
+        return;
+    };
     let mut n = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: sys::tray_hwnd(tray),
         uFlags: NIF_GUID | NIF_INFO,
-        guidItem: GUID::from_u128(guid(key)),
+        guidItem: GUID::from_u128(guid),
         dwInfoFlags: NIIF_INFO,
         ..Default::default()
     };
@@ -220,7 +260,9 @@ fn balloon(tray: &TrayIcon, key: &str, message: &str) {
         *dst = src;
     }
     unsafe {
-        let _ = Shell_NotifyIconW(NIM_MODIFY, &n);
+        if !Shell_NotifyIconW(NIM_MODIFY, &n).as_bool() {
+            message_box(message);
+        }
     }
 }
 struct App {
@@ -229,6 +271,9 @@ struct App {
     fonts: Fonts,
     menus: Menus,
     icons: BTreeMap<String, TrayIcon>,
+    guid_icons: HashSet<String>,
+    config_modified: Option<std::time::SystemTime>,
+    next_source_id: u64,
     snapshot: Snapshot,
     sources: Vec<Source>,
     history: Vec<History>,
@@ -245,6 +290,9 @@ struct App {
     closed_on_tray: Option<Instant>,
 }
 struct Source {
+    id: u64,
+    key: String,
+    started: Option<Instant>,
     provider: Option<Box<dyn providers::Provider>>,
     pools: Vec<Pool>,
     next: Instant,
@@ -262,7 +310,7 @@ fn tray_keys(config: &Config, snapshot: &Snapshot) -> Vec<String> {
     keys
 }
 impl Source {
-    fn new(provider: Box<dyn providers::Provider>) -> Self {
+    fn new(id: u64, provider: Box<dyn providers::Provider>) -> Self {
         let pools = if provider.detect() {
             vec![Pool {
                 key: provider.key().into(),
@@ -272,6 +320,9 @@ impl Source {
             Vec::new()
         };
         Self {
+            id,
+            key: provider.key().into(),
+            started: None,
             provider: Some(provider),
             pools,
             next: Instant::now(),
@@ -320,6 +371,7 @@ impl Source {
                     .collect();
             }
         }
+        self.started = None;
         self.provider = Some(provider);
         self.pools = pools.clone();
         pools
@@ -337,7 +389,16 @@ impl App {
     }
     fn sync_icons(&mut self) {
         let keys = tray_keys(&self.config, &self.snapshot);
-        self.icons.retain(|key, _| keys.contains(key));
+        self.icons.retain(|key, icon| {
+            let keep = keys.contains(key);
+            if keep && icon.rect().is_none() {
+                self.store
+                    .log("Tepsi simgesi kaydı kayboldu; yeniden deneniyor");
+                return false;
+            }
+            keep
+        });
+        self.guid_icons.retain(|key| self.icons.contains_key(key));
         for (key, item) in &self.menus.pools {
             let detected = self.snapshot.pools.iter().any(|p| &p.key == key);
             item.set_enabled(detected);
@@ -366,7 +427,8 @@ impl App {
             let size = sys::icon_size(point);
             let initial = !self.attempted;
             let pix = render::icon(&mut self.fonts, p, now, initial, size);
-            let Ok(icon) = Icon::from_rgba(render::icon_rgba(&pix), size, size) else {
+            let rgba = render::icon_rgba(&pix);
+            let Ok(icon) = Icon::from_rgba(rgba.clone(), size, size) else {
                 continue;
             };
             let tip = if key == "kotam" {
@@ -377,21 +439,144 @@ impl App {
             if let Some(tray) = self.icons.get(key) {
                 let _ = tray.set_icon(Some(icon));
                 let _ = tray.set_tooltip(Some(tip));
-            } else {
-                match TrayIconBuilder::new()
-                    .with_guid(guid(key))
+                continue;
+            }
+            let builder = |icon: Icon| {
+                TrayIconBuilder::new()
                     .with_menu(Box::new(self.menus.menu.clone()))
                     .with_menu_on_left_click(false)
                     .with_icon(icon)
-                    .with_tooltip(tip)
-                    .build()
-                {
-                    Ok(tray) => {
+                    .with_tooltip(tip.clone())
+            };
+            if let Some(id) = guid(key) {
+                match builder(icon).with_guid(id).build() {
+                    Ok(tray) if tray.rect().is_some() => {
+                        self.guid_icons.insert(key.clone());
                         self.icons.insert(key.clone(), tray);
+                        continue;
                     }
-                    Err(_) => self.store.log("Tepsi simgesi oluşturulamadı"),
+                    _ => self
+                        .store
+                        .log("GUID ile tepsi simgesi eklenemedi; GUID olmadan yeniden deneniyor"),
                 }
             }
+            if let Ok(icon) = Icon::from_rgba(rgba, size, size) {
+                match builder(icon).build() {
+                    Ok(tray) if tray.rect().is_some() => {
+                        self.icons.insert(key.clone(), tray);
+                    }
+                    _ => self.store.log("Tepsi simgesi oluşturulamadı"),
+                }
+            }
+        }
+        if self.icons.is_empty() {
+            self.store
+                .log("Hiçbir tepsi simgesi eklenemedi; uygulama kapanıyor");
+            message_box("Tepsi simgesi eklenemedi. / Could not add a tray icon.");
+            unsafe {
+                PostQuitMessage(1);
+            }
+        }
+    }
+    fn notify_config(&self) {
+        for warning in &self.config.warnings {
+            let text = i18n::t(warning);
+            if let Some((key, tray)) = self
+                .icons
+                .iter()
+                .find(|(key, _)| self.guid_icons.contains(*key))
+            {
+                balloon(tray, key, text);
+            } else {
+                message_box(text);
+            }
+        }
+    }
+    fn update_config(&mut self, mut c: Config) {
+        let old = &self.config;
+        // Preserve session state and in-flight reads for providers unaffected by settings.
+        let custom_changed = |key: &str| {
+            let a = providers::custom_keys(old)
+                .into_iter()
+                .find(|(_, k)| k == key)
+                .map(|(c, _)| c);
+            let b = providers::custom_keys(&c)
+                .into_iter()
+                .find(|(_, k)| k == key)
+                .map(|(c, _)| c);
+            a != b
+        };
+        let mut previous = std::mem::take(&mut self.sources);
+        for provider in providers::sources(&c) {
+            let key = provider.key();
+            let changed = match key {
+                "codex" => old.codex_hesap != c.codex_hesap,
+                "copilot" => old.copilot_gh_kullanici != c.copilot_gh_kullanici,
+                "meshy" => old.meshy_aylik_kredi != c.meshy_aylik_kredi,
+                key if !model::KNOWN.contains(&key) => custom_changed(key),
+                _ => false,
+            };
+            if !changed && let Some(index) = previous.iter().position(|s| s.key == key) {
+                self.sources.push(previous.remove(index));
+            } else {
+                self.next_source_id += 1;
+                self.sources
+                    .push(Source::new(self.next_source_id, provider));
+            }
+        }
+        if c.dil != old.dil {
+            i18n::install(&c.dil);
+            self.pending_notices.clear();
+        }
+        let schedule = c.aralik_dk != old.aralik_dk;
+        c.windows_ile_baslat = sys::autostart_enabled();
+        self.config = c;
+        self.config_modified = self.store.config_modified();
+        self.menus.sync(&self.config);
+        if schedule {
+            self.schedule();
+        }
+        self.merge_sources();
+        self.update_busy();
+        self.sync_icons();
+        self.notify_config();
+        self.redraw();
+    }
+    fn reload_config(&mut self) {
+        if self.store.config_modified() != self.config_modified {
+            match self.store.load_config() {
+                Ok(c) => self.update_config(c),
+                Err(_) => self.store.log("Ayarlar yeniden yüklenemedi"),
+            }
+        }
+    }
+    fn update_busy(&mut self) {
+        self.busy = self
+            .sources
+            .iter()
+            .any(|s| s.started.is_some_and(|t| t.elapsed().as_secs() < 40));
+        self.menus.refresh.set_enabled(!self.busy);
+    }
+    fn expire_fetches(&mut self) {
+        let mut changed = false;
+        for s in &mut self.sources {
+            if s.started.is_some_and(|t| t.elapsed().as_secs() >= 40) {
+                s.started = None;
+                for pool in &mut s.pools {
+                    pool.warnings.push(providers::Error::Timeout.to_string());
+                    for w in &mut pool.windows {
+                        w.unknown = true;
+                    }
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            self.store.log("Çekim zaman aşımı");
+            self.merge_sources();
+            self.update_busy();
+            self.sync_icons();
+            self.redraw();
         }
     }
     fn schedule(&mut self) {
@@ -403,8 +588,10 @@ impl App {
         }
     }
     fn refresh(&mut self) {
+        self.reload_config();
+        self.expire_fetches();
         let now = Instant::now();
-        for (index, source) in self.sources.iter_mut().enumerate() {
+        for source in &mut self.sources {
             if now < source.next {
                 continue;
             }
@@ -423,16 +610,17 @@ impl App {
                 });
             }
             source.next = now + provider.interval();
+            source.started = Some(now);
+            let id = source.id;
             let tx = self.tx.clone();
             let thread = self.thread;
             std::thread::spawn(move || {
                 let pools = provider.read(&providers::NativeIo, Utc::now());
-                send(&tx, thread, Event::Fetched(index, provider, pools));
+                send(&tx, thread, Event::Fetched(id, provider, pools));
             });
         }
         self.merge_sources();
-        self.busy = self.sources.iter().any(|s| s.provider.is_none());
-        self.menus.refresh.set_enabled(!self.busy);
+        self.update_busy();
         self.sync_icons();
         self.redraw();
         self.schedule();
@@ -448,19 +636,18 @@ impl App {
                 }
             }
         }
-        for p in &pools {
-            let _ = self.menus.add_pool(&p.key, &self.config);
-        }
+        providers::limit_custom_pools(&mut pools);
+        self.menus.sync_pools(&pools, &self.config);
         self.snapshot.pools = pools;
     }
-    fn fetched(&mut self, index: usize, provider: Box<dyn providers::Provider>, pools: Vec<Pool>) {
+    fn fetched(&mut self, id: u64, provider: Box<dyn providers::Provider>, pools: Vec<Pool>) {
+        let Some(index) = self.sources.iter().position(|s| s.id == id) else {
+            return;
+        };
         let mut pools = self.sources[index].complete(provider, pools);
-        pools.retain(|p| {
-            !self.sources[index + 1..]
-                .iter()
-                .any(|source| source.pools.iter().any(|other| other.key == p.key))
-        });
-        self.busy = self.sources.iter().any(|s| s.provider.is_none());
+        self.merge_sources();
+        pools.retain(|p| self.snapshot.pools.iter().any(|other| other.key == p.key));
+        self.update_busy();
         self.attempted = true;
         self.menus.refresh.set_enabled(!self.busy);
         let now = Utc::now();
@@ -508,11 +695,17 @@ impl App {
             self.pending_notices.clear();
         }
         if let Some(message) = self.pending_notices.pop_front() {
-            if let Some((key, icon)) = self.icons.iter().next() {
+            if let Some((key, icon)) = self
+                .icons
+                .iter()
+                .find(|(key, _)| self.guid_icons.contains(*key))
+            {
                 balloon(icon, key, &message);
-                if self.notice_timer == 0 {
-                    self.notice_timer = unsafe { SetTimer(None, 0, 10_000, None) };
-                }
+            } else {
+                message_box(&message);
+            }
+            if self.notice_timer == 0 {
+                self.notice_timer = unsafe { SetTimer(None, 0, 10_000, None) };
             }
         } else if self.notice_timer != 0 {
             unsafe {
@@ -604,55 +797,49 @@ impl App {
             sys::open_path(&self.store.settings());
             return true;
         }
-        let mut c = self.config.clone();
-        if id == *self.menus.notices.id() {
-            c.bildirimler = self.menus.notices.is_checked();
-        } else if id == *self.menus.auto.id() {
-            let on = self.menus.auto.is_checked();
-            if sys::set_autostart(on).is_ok() {
-                c.windows_ile_baslat = on;
-            } else {
-                self.store.log("Windows başlangıç kaydı değiştirilemedi");
-            }
-        } else if let Some((key, item)) = self.menus.pools.iter().find(|(_, i)| id == *i.id()) {
-            if item.is_checked() {
-                if !c.tepside.contains(key) {
-                    c.tepside.push(key.clone());
+        let previous_autostart = sys::autostart_enabled();
+        let result = self.store.change_config(|c| {
+            if id == *self.menus.notices.id() {
+                c.bildirimler = self.menus.notices.is_checked();
+            } else if id == *self.menus.auto.id() {
+                let on = self.menus.auto.is_checked();
+                if sys::set_autostart(on).is_ok() {
+                    c.windows_ile_baslat = on;
+                } else {
+                    self.store.log("Windows başlangıç kaydı değiştirilemedi");
                 }
-            } else {
-                c.tepside.retain(|k| k != key);
+            } else if let Some((key, item)) = self.menus.pools.iter().find(|(_, i)| id == *i.id()) {
+                if item.is_checked() {
+                    if !c.tepside.contains(key) {
+                        c.tepside.push(key.clone());
+                    }
+                } else {
+                    c.tepside.retain(|k| k != key);
+                }
+            } else if let Some((n, _)) = self.menus.intervals.iter().find(|(_, i)| id == *i.id()) {
+                c.aralik_dk = *n;
+            } else if let Some((language, _)) =
+                self.menus.languages.iter().find(|(_, i)| id == *i.id())
+            {
+                c.dil = (*language).into();
             }
-        } else if let Some((n, _)) = self.menus.intervals.iter().find(|(_, i)| id == *i.id()) {
-            c.aralik_dk = *n;
-        } else if let Some((language, _)) = self.menus.languages.iter().find(|(_, i)| id == *i.id())
-        {
-            c.dil = (*language).into();
-        } else {
-            return true;
+        });
+        match result {
+            Ok(c) => {
+                self.update_config(c);
+                self.refresh();
+            }
+            Err(_) => {
+                if previous_autostart != sys::autostart_enabled() {
+                    let _ = sys::set_autostart(previous_autostart);
+                }
+                self.store.log("Ayarlar kaydedilemedi");
+                self.menus.sync(&self.config);
+            }
         }
-        if self.store.save_config(&c).is_ok() {
-            let change = c.aralik_dk != self.config.aralik_dk;
-            let language_change = c.dil != self.config.dil;
-            self.config = c;
-            if language_change {
-                i18n::install(&self.config.dil);
-                self.pending_notices.clear();
-            }
-            if change {
-                self.schedule();
-            }
-        } else {
-            if c.windows_ile_baslat != self.config.windows_ile_baslat {
-                let _ = sys::set_autostart(self.config.windows_ile_baslat);
-            }
-            self.store.log("Ayarlar kaydedilemedi");
-        }
-        self.menus.sync(&self.config);
         if !self.config.bildirimler {
             self.next_notice();
         }
-        self.sync_icons();
-        self.redraw();
         true
     }
     fn minute(&mut self) {
@@ -671,11 +858,14 @@ fn run() -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    let store = Storage::open()?;
+    let store = Storage::open().inspect_err(|_| {
+        message_box("Depolama açılamadı. / Could not open storage.");
+    })?;
     let mut config = match store.load_config() {
         Ok(c) => c,
         Err(_) => {
             store.log("Ayarlar okunamadı");
+            message_box("Ayarlar okunamadı. / Could not read settings.");
             return Err(anyhow::anyhow!("Ayarlar okunamadı"));
         }
     };
@@ -687,13 +877,19 @@ fn run() -> Result<()> {
     }
     let history = store.history(now);
     let notices = store.load_notices();
-    let fonts = Fonts::load()?;
+    let fonts = Fonts::load().inspect_err(|_| {
+        store.log("Yazı tipi yüklenemedi");
+        message_box("Yazı tipi yüklenemedi. / Could not load font.");
+    })?;
     panel::register()?;
     let menus = Menus::new(&config)?;
     let sources = providers::sources(&config)
         .into_iter()
-        .map(Source::new)
-        .collect();
+        .enumerate()
+        .map(|(index, provider)| Source::new(index as u64, provider))
+        .collect::<Vec<_>>();
+    let next_source_id = sources.len() as u64;
+    let config_modified = store.config_modified();
     let mut msg = MSG::default();
     unsafe {
         let _ = PeekMessageW(&mut msg, None, WM_APP, WM_APP, PM_NOREMOVE);
@@ -729,6 +925,9 @@ fn run() -> Result<()> {
         fonts,
         menus,
         icons: BTreeMap::new(),
+        guid_icons: HashSet::new(),
+        config_modified,
+        next_source_id,
         snapshot: Snapshot::default(),
         sources,
         history,
@@ -745,28 +944,30 @@ fn run() -> Result<()> {
         closed_on_tray: None,
     };
     app.refresh();
+    app.notify_config();
+    let heartbeat = unsafe { SetTimer(None, 0, 1000, None) };
     let minute = unsafe { SetTimer(None, 0, 60_000, None) };
     'messages: loop {
         let r = unsafe { GetMessageW(&mut msg, None, 0, 0) };
         if r.0 <= 0 {
             break;
         }
-        match msg.message {
-            WAKE if msg.hwnd.is_invalid() => {
-                while let Ok(e) = rx.try_recv() {
-                    match e {
-                        Event::Menu(id) => {
-                            if !app.menu(id) {
-                                break 'messages;
-                            }
-                        }
-                        Event::Tray(p) => app.toggle(p, false),
-                        Event::Fetched(index, provider, pools) => {
-                            app.fetched(index, provider, pools)
-                        }
+        // Thread messages can be lost during a native modal menu loop.
+        // Drain on every message, including the one-second watchdog timer.
+        while let Ok(e) = rx.try_recv() {
+            match e {
+                Event::Menu(id) => {
+                    if !app.menu(id) {
+                        break 'messages;
                     }
                 }
+                Event::Tray(p) => app.toggle(p, false),
+                Event::Fetched(id, provider, pools) => app.fetched(id, provider, pools),
             }
+        }
+        match msg.message {
+            WAKE if msg.hwnd.is_invalid() => {}
+            WM_TIMER if msg.hwnd.is_invalid() && msg.wParam.0 == heartbeat => app.expire_fetches(),
             panel::PANEL_EVENT if msg.hwnd.is_invalid() => {
                 app.panel_event(msg.wParam.0, msg.lParam.0)
             }
@@ -782,12 +983,14 @@ fn run() -> Result<()> {
         }
     }
     unsafe {
+        let _ = KillTimer(None, heartbeat);
         let _ = KillTimer(None, minute);
         let _ = KillTimer(None, app.refresh_timer);
         if app.notice_timer != 0 {
             let _ = KillTimer(None, app.notice_timer);
         }
     }
+    anyhow::ensure!(!app.icons.is_empty(), "Tepsi simgesi eklenemedi");
     Ok(())
 }
 fn live_args(args: &[std::ffi::OsString]) -> Result<(PathBuf, Option<&str>)> {
@@ -815,6 +1018,7 @@ fn live_snapshot(config: &Config, io: &dyn providers::Io) -> Snapshot {
             }
         }
     }
+    providers::limit_custom_pools(&mut pools);
     Snapshot {
         pools,
         measured: Some(Utc::now()),
@@ -888,7 +1092,8 @@ fn debug(args: &[std::ffi::OsString]) -> Result<bool> {
         "Kullanım: --panel-png <yol> --ornek <json> veya --simge-png <klasör> --ornek <json>"
     );
     i18n::install(args.get(5).and_then(|s| s.to_str()).unwrap_or("tr"));
-    let mut value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&args[3])?)?;
+    let mut value: serde_json::Value =
+        providers::read_json(std::path::Path::new(&args[3])).map_err(|e| anyhow::anyhow!("{e}"))?;
     let now = value
         .as_object_mut()
         .and_then(|m| m.remove("_ornek_zamani"))
@@ -949,6 +1154,42 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn release_workflow_separates_build_and_publish_permissions() {
+        let workflow = include_str!("../.github/workflows/release.yml").replace("\r\n", "\n");
+        let (build, publish) = workflow.split_once("  release:\n").unwrap();
+        assert!(build.contains("contents: read"));
+        assert!(!build.contains("contents: write"));
+        assert!(build.contains("persist-credentials: false"));
+        assert!(build.contains("cargo build --locked --release"));
+        assert!(build.contains("actions/upload-artifact@"));
+        assert!(publish.contains("needs: build"));
+        assert!(publish.contains("contents: write"));
+        assert!(publish.contains("actions/download-artifact@"));
+        assert!(publish.contains("gh release create"));
+        assert!(!publish.contains("cargo ") && !publish.contains("actions/checkout"));
+        let ci = include_str!("../.github/workflows/ci.yml");
+        assert!(ci.contains("contents: read") && ci.contains("persist-credentials: false"));
+        for line in workflow
+            .lines()
+            .chain(ci.lines())
+            .filter(|line| line.contains("uses: "))
+        {
+            let hash = line.split_once('@').unwrap().1;
+            assert_eq!(hash.len(), 40);
+            assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+    }
+    #[test]
+    fn tray_guid_depends_on_executable_and_key() {
+        let path = std::path::Path::new(r"C:\Tools\kotam.exe");
+        assert_eq!(guid_for(path, "codex"), guid_for(path, "codex"));
+        assert_ne!(guid_for(path, "codex"), guid_for(path, "claude"));
+        assert_ne!(
+            guid_for(path, "codex"),
+            guid_for(std::path::Path::new(r"C:\Downloads\kotam.exe"), "codex")
+        );
+    }
     #[test]
     fn live_png_arguments() {
         let args = |values: &[&str]| {

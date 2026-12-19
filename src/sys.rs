@@ -50,7 +50,47 @@ pub fn autostart_enabled() -> bool {
         return false;
     };
     let mut size = 0;
-    unsafe { RegQueryValueExW(key.0, NAME, None, None, None, Some(&mut size)).is_ok() }
+    let mut kind = REG_VALUE_TYPE::default();
+    unsafe {
+        if RegQueryValueExW(key.0, NAME, None, Some(&mut kind), None, Some(&mut size)).is_err()
+            || kind != REG_SZ
+            || size > 65536
+            || size % 2 != 0
+        {
+            return false;
+        }
+        let mut bytes = vec![0u8; size as usize];
+        if RegQueryValueExW(
+            key.0,
+            NAME,
+            None,
+            Some(&mut kind),
+            Some(bytes.as_mut_ptr()),
+            Some(&mut size),
+        )
+        .is_err()
+            || kind != REG_SZ
+        {
+            return false;
+        }
+        let stored: Vec<u16> = bytes[..size as usize]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        let Ok(exe) = std::env::current_exe() else {
+            return false;
+        };
+        configure_run(true, &exe, |expected| {
+            if stored == expected.unwrap_or_default() {
+                Ok(())
+            } else {
+                Err(anyhow!("Different executable path"))
+            }
+        })
+        .is_ok()
+    }
 }
 fn configure_run(
     on: bool,

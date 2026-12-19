@@ -172,12 +172,10 @@ pub fn parse(json: &str, now: Time) -> anyhow::Result<Snapshot> {
                 });
             }
         }
-        if ["claude", "codex"].contains(&pool.key.as_str())
-            && pool.windows.iter().all(|w| w.used == Some(0.0))
-        {
-            for w in &mut pool.windows {
-                w.unknown = true;
-            }
+        // This parser consumes exported observations; native provider measurements
+        // bypass it and retain real zero usage.
+        if ["claude", "codex"].contains(&pool.key.as_str()) {
+            crate::providers::reject_all_zero(pool);
         }
     }
     Ok(result)

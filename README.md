@@ -18,7 +18,7 @@ Screenshots contain synthetic example data. [Turkish panel screenshot](docs/pane
 | Codex | `$CODEX_HOME` (defaults to `%USERPROFILE%/.codex`) or CodexBar snapshot. Reads `%APPDATA%/CodexBar/codex-accounts/snapshots.json` first, then the newest timestamped core rate-limit event in the 40 most recently modified `sessions/**/*.jsonl` files. No network. Measurements older than 45 minutes are unknown. Multiple CodexBar accounts require selection. | Global interval |
 | Antigravity | `agy.exe` on PATH or `%LOCALAPPDATA%/agy/bin/agy.exe`. Runs `agy -p /usage --output-format json` with a 30-second timeout. Accepts successful quota-command responses with no model turns/tokens. | 5 min |
 | GitHub Copilot | `gh.exe` on PATH. Runs `gh api copilot_internal/user --hostname github.com` through the active GitHub CLI account or configured account. Reads premium request counts, reset date and plan. Total timeout is 20 seconds. | 10 min |
-| Meshy | `MESHY_API_KEY` environment variable, then `%USERPROFILE%/.claude.json` → `mcpServers.meshy.env.MESHY_API_KEY`. Calls `GET https://api.meshy.ai/openapi/v1/balance`; displays credits remaining, with a percentage if a monthly allowance is configured. | 10 min |
+| Meshy | `MESHY_API_KEY` environment variable, then `%USERPROFILE%/.claude.json` → `mcpServers.meshy.env.MESHY_API_KEY`. Calls `GET https://api.meshy.ai/openapi/v1/balance`; displays credits remaining, with a percentage if a monthly allowance is configured or returned by the API. | 10 min |
 | Custom command | User-configured executable and arguments. Reads JSON from standard output with a 30-second timeout. | Configured interval (at least 1 min) |
 
 **Unofficial: uses undocumented endpoints that may change.** Kotam is independent of the service providers. Measurement availability depends on their APIs and local tools.
@@ -40,9 +40,13 @@ There is no telemetry or account service. Usage data and history remain on your 
 
 Settings, quota-only history (retained for seven days), notification state and logs are in `%APPDATA%/Kotam/`. The tray menu opens the settings file.
 
+## Security
+
+The settings file can execute commands through custom providers. Child processes inherit your user environment. Add only commands you trust. HTTP requests to Claude and Meshy use direct TLS connections and do not inherit environment proxy settings.
+
 ## Settings
 
-`%APPDATA%/Kotam/ayarlar.toml` is created on first launch with all settings and English comments. Menu changes retain the documented settings and comments. Restart Kotam after manually editing it. The GUI supports Turkish and English. The settings keys retain their Turkish names.
+`%APPDATA%/Kotam/ayarlar.toml` is created on first launch with all settings and English comments. Menu changes retain the documented settings and comments. Manual edits take effect at the next refresh. The GUI supports Turkish and English. The settings keys retain their Turkish names.
 
 | Key | Meaning |
 | --- | --- |
@@ -53,7 +57,7 @@ Settings, quota-only history (retained for seven days), notification state and l
 | `windows_ile_baslat` | Start with Windows; managed via the tray menu. |
 | `copilot_gh_kullanici` | Optional GitHub CLI account name. Empty uses the active account. |
 | `codex_hesap` | Optional CodexBar snapshot account ID. Empty uses automatic selection. If set, unscoped session fallback is disabled. |
-| `meshy_aylik_kredi` | Positive monthly credit allowance. Default 0 shows only remaining credits without percentage notifications. |
+| `meshy_aylik_kredi` | Positive monthly credit allowance. Default 0 uses the API monthly allowance when available, otherwise shows remaining credits only. |
 | `[[ozel]]` | Custom providers (none by default). |
 
 ### Custom commands
@@ -64,7 +68,7 @@ Each command uses `ad` (pool name), `komut` (executable followed by separate arg
 {"plan":"Example","windows":[{"name":"Session","used_percent":25,"resets_at":"2026-12-24T01:00:00Z","length_minutes":300}],"warnings":[]}
 ```
 
-The timestamp is ISO 8601 with timezone. A missing percentage is unknown; missing duration or reset time hides the pacing marker. A multi-pool object such as `{"claude": {...}, "codex": {...}}` also works. On duplicate pool keys, the last custom source takes precedence.
+The timestamp is ISO 8601 with timezone. A missing percentage is unknown; missing duration or reset time hides the pacing marker. A multi-pool object such as `{"claude": {...}, "codex": {...}}` also works. Colliding or reserved command names receive an `ozel:` prefix and a numeric suffix if needed. Multi-pool command outputs use a command-specific namespace. Up to 20 custom pools are shown.
 
 To opt in to an existing `limit.py` script supporting `--json`, replace the default `ozel = []` line with:
 
