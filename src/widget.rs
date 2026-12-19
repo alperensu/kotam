@@ -36,8 +36,32 @@ const OBSERVER: PCWSTR = w!("KotamShellObserver");
 pub const THEME: usize = 9;
 const ANIMATION_MS: f32 = 450.0;
 
+/// High-rate shell events (restart, changed, theme) are not queued again while one
+/// of the same kind is still waiting in the channel.
+static QUEUED: [std::sync::atomic::AtomicBool; 3] =
+    [const { std::sync::atomic::AtomicBool::new(false) }; 3];
+fn queue_slot(code: usize) -> Option<usize> {
+    match code {
+        RESTART => Some(0),
+        CHANGED => Some(1),
+        THEME => Some(2),
+        _ => None,
+    }
+}
+/// Claims the pending slot for `code`; false when the same kind is already queued.
+fn claim(flags: &[std::sync::atomic::AtomicBool; 3], code: usize) -> bool {
+    queue_slot(code).is_none_or(|slot| !flags[slot].swap(true, std::sync::atomic::Ordering::AcqRel))
+}
+/// Called by the main loop when it takes an event out of the channel.
+pub fn dequeued(code: usize) {
+    if let Some(slot) = queue_slot(code) {
+        QUEUED[slot].store(false, std::sync::atomic::Ordering::Release);
+    }
+}
 fn post(code: usize, value: isize) {
-    crate::window_event(crate::Event::Shell(code, value));
+    if claim(&QUEUED, code) {
+        crate::window_event(crate::Event::Shell(code, value));
+    }
 }
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
@@ -795,6 +819,17 @@ pub fn png(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pending_shell_event_is_not_queued_twice() {
+        let flags = [const { std::sync::atomic::AtomicBool::new(false) }; 3];
+        assert!(claim(&flags, THEME));
+        assert!(!claim(&flags, THEME));
+        assert!(claim(&flags, CHANGED));
+        flags[2].store(false, std::sync::atomic::Ordering::Release);
+        assert!(claim(&flags, THEME));
+        assert!(claim(&flags, LEFT));
+        assert!(claim(&flags, LEFT));
+    }
     #[test]
     fn ratio_and_easing() {
         assert_eq!(angle(0.0), 0.0);

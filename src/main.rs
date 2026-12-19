@@ -278,6 +278,13 @@ fn message_box(message: &str) {
         );
     }
 }
+/// A thread timer message for `id`; id 0 means "timer not active" and never matches.
+fn timer_id_matches(is_thread_message: bool, wparam: usize, id: usize) -> bool {
+    is_thread_message && id != 0 && wparam == id
+}
+fn timer_is(msg: &MSG, id: usize) -> bool {
+    timer_id_matches(msg.hwnd.is_invalid(), msg.wParam.0, id)
+}
 fn cursor() -> POINT {
     let mut p = POINT::default();
     unsafe {
@@ -298,6 +305,15 @@ fn pending_warnings(shown: &[&'static str], current: &[&'static str]) -> Vec<&'s
 /// Single gate for tray balloons: nothing is shown while notifications are off.
 fn balloon_allowed(enabled: bool) -> bool {
     enabled
+}
+/// The settings-reload note is cleared only by a successful load; an I/O error
+/// (`Err(false)`) keeps whatever was known, and an invalid file sets it.
+fn reload_failed_after<T>(current: bool, result: &Result<Option<T>, bool>) -> bool {
+    match result {
+        Ok(Some(_)) => false,
+        Ok(None) | Err(false) => current,
+        Err(true) => true,
+    }
 }
 /// Application warnings shown in the panel instead of balloons while notifications are off.
 fn app_notes(
@@ -378,6 +394,7 @@ struct App {
     fallback: bool,
     fallback_notified: bool,
     reload_failed: bool,
+    reload_notified: bool,
     widget_failures: VecDeque<Instant>,
     shell_debounce: [Debounce; 3],
     debounce_timer: usize,
@@ -602,6 +619,7 @@ impl App {
         }
     }
     fn shell_event(&mut self, event: usize, value: isize) {
+        widget::dequeued(event);
         if let Some(index) = SHELL_CHANGES.iter().position(|&code| code == event) {
             if self.shell_debounce[index].request(Instant::now()) {
                 self.apply_shell_change(event);
@@ -643,7 +661,9 @@ impl App {
             _ => {}
         }
     }
-    fn show_menu(&self, anchor: Option<(HWND, POINT)>) {
+    /// Returns true when the anchored menu produced a command selection.
+    fn show_menu(&self, anchor: Option<(HWND, POINT)>) -> bool {
+        let mut chosen = false;
         unsafe {
             let hwnd = anchor.map_or(self.observer.0, |(owner, _)| owner);
             if let Some((_, point)) = anchor {
@@ -663,6 +683,7 @@ impl App {
                     None,
                 );
                 if selected.0 > 0 {
+                    chosen = true;
                     SendMessageW(
                         hwnd,
                         WM_COMMAND,
@@ -681,6 +702,7 @@ impl App {
             }
             let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         }
+        chosen
     }
     fn redraw(&mut self) {
         self.snapshot.app_notes = app_notes(
@@ -842,6 +864,7 @@ impl App {
                 }
             }
         }
+        self.notify_reload_failed();
         if self.fallback && !self.fallback_notified && self.notify(i18n::t("widget_fallback")) {
             self.fallback_notified = true;
         }
@@ -866,9 +889,20 @@ impl App {
         balloon_allowed(self.config.bildirimler)
             && self.icons.values().any(|tray| tray.balloon(message))
     }
+    // A reload failure that happened while notifications were off is shown once
+    // as a balloon when they are turned on.
+    fn notify_reload_failed(&mut self) {
+        if self.reload_failed
+            && !self.reload_notified
+            && self.notify(i18n::t("settings_reload_failed"))
+        {
+            self.reload_notified = true;
+        }
+    }
     // Warnings are shown once per change of the warning set; one that could not be
     // shown yet (no tray icon) is retried later.
     fn notify_config(&mut self) {
+        self.notify_reload_failed();
         let current = self.config.warnings.clone();
         self.shown_warnings.retain(|w| current.contains(w));
         for warning in pending_warnings(&self.shown_warnings, &current) {
@@ -931,17 +965,17 @@ impl App {
                 if reload {
                     self.reload_pending = false;
                 }
+                self.reload_failed = reload_failed_after(self.reload_failed, &result);
                 match result {
                     Ok(Some(loaded)) => {
-                        self.reload_failed = false;
+                        self.reload_notified = false;
                         self.update_config(loaded.config, loaded.providers)
                     }
                     Ok(None) => (),
                     Err(invalid) => {
                         if invalid {
-                            self.notify(i18n::t("settings_reload_failed"));
+                            self.reload_notified = self.notify(i18n::t("settings_reload_failed"));
                         }
-                        self.reload_failed = invalid;
                         self.menus.sync(&self.config);
                         self.sync_tray();
                         self.redraw();
@@ -1229,12 +1263,16 @@ impl App {
                     p.finish_open();
                     let anchor = (p.hwnd, p.menu_anchor());
                     p.begin_menu();
-                    self.show_menu(Some(anchor));
-                    if let Some(p) = &mut self.panel
-                        && !p.end_menu()
-                    {
-                        self.io
-                            .log("Panel menü sonrası ön planı alamadı; dış tıklama izleniyor");
+                    let selected = self.show_menu(Some(anchor));
+                    match self.panel.as_mut().map(|p| p.end_menu(selected)) {
+                        Some(panel::MenuEnd::Lost) => {
+                            self.close_panel("odak kaybı", true);
+                            return;
+                        }
+                        Some(panel::MenuEnd::Unfocused) => self
+                            .io
+                            .log("Panel menü sonrası ön planı alamadı; dış tıklama izleniyor"),
+                        _ => {}
                     }
                     self.redraw();
                 }
@@ -1400,6 +1438,7 @@ fn run() -> Result<()> {
         fallback: false,
         fallback_notified: false,
         reload_failed: false,
+        reload_notified: false,
         widget_failures: VecDeque::new(),
         shell_debounce: Default::default(),
         debounce_timer: 0,
@@ -1463,27 +1502,24 @@ fn run() -> Result<()> {
         app.flush_shell_changes();
         match msg.message {
             WAKE if msg.hwnd == app.observer.0 => {}
-            WM_TIMER if msg.hwnd.is_invalid() && msg.wParam.0 == app.debounce_timer => {}
-            WM_TIMER if msg.hwnd.is_invalid() && msg.wParam.0 == heartbeat => app.expire_fetches(),
-            WM_TIMER if msg.hwnd.is_invalid() && msg.wParam.0 == position_timer => {
+            WM_TIMER if timer_is(&msg, app.debounce_timer) => {}
+            WM_TIMER if timer_is(&msg, heartbeat) => app.expire_fetches(),
+            WM_TIMER if timer_is(&msg, position_timer) => {
                 let fallback = app.fallback;
                 app.widget_update(false);
                 if fallback != app.fallback
                     || app.icons.is_empty()
                     || app.no_guid.values().any(|t| t.elapsed() >= GUID_RETRY)
                     || (app.fallback && !app.fallback_notified && app.config.bildirimler)
+                    || (app.reload_failed && !app.reload_notified && app.config.bildirimler)
                 {
                     app.sync_tray();
                 }
             }
-            WM_TIMER if msg.hwnd.is_invalid() && msg.wParam.0 == app.widget_timer => {
-                app.animation_frame()
-            }
-            WM_TIMER if msg.hwnd.is_invalid() && msg.wParam.0 == app.refresh_timer => app.refresh(),
-            WM_TIMER if msg.hwnd.is_invalid() && msg.wParam.0 == minute => app.minute(),
-            WM_TIMER if msg.hwnd.is_invalid() && msg.wParam.0 == app.notice_timer => {
-                app.next_notice()
-            }
+            WM_TIMER if timer_is(&msg, app.widget_timer) => app.animation_frame(),
+            WM_TIMER if timer_is(&msg, app.refresh_timer) => app.refresh(),
+            WM_TIMER if timer_is(&msg, minute) => app.minute(),
+            WM_TIMER if timer_is(&msg, app.notice_timer) => app.next_notice(),
             _ => unsafe {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -1690,6 +1726,26 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reload_note_survives_io_errors_and_clears_on_success() {
+        let ok: Result<Option<u8>, bool> = Ok(Some(1));
+        let none: Result<Option<u8>, bool> = Ok(None);
+        assert!(!reload_failed_after(true, &ok));
+        assert!(reload_failed_after(true, &none));
+        assert!(!reload_failed_after(false, &none));
+        assert!(reload_failed_after(true, &Err::<Option<u8>, _>(false)));
+        assert!(!reload_failed_after(false, &Err::<Option<u8>, _>(false)));
+        assert!(reload_failed_after(false, &Err::<Option<u8>, _>(true)));
+    }
+
+    #[test]
+    fn inactive_timer_id_never_matches() {
+        assert!(!timer_id_matches(true, 0, 0));
+        assert!(timer_id_matches(true, 7, 7));
+        assert!(!timer_id_matches(false, 7, 7));
+        assert!(!timer_id_matches(true, 7, 8));
+    }
+
     #[test]
     fn shell_events_are_debounced_and_widget_failures_need_three_attempts() {
         use std::time::Duration;

@@ -49,6 +49,8 @@ struct WindowState {
     opened_at: Option<Instant>,
     menu_open: bool,
     retry_foreground: bool,
+    foreground_obtained: bool,
+    closing: bool,
 }
 thread_local! {
     static WINDOW_STATE: Cell<Option<WindowState>> = const { Cell::new(None) };
@@ -63,8 +65,79 @@ fn change_window_state(hwnd: HWND, change: impl FnOnce(&mut WindowState)) {
     }
 }
 
-fn close_on_deactivate(elapsed: Duration, own_window: bool, menu_open: bool) -> bool {
-    elapsed >= OPEN_GRACE && !own_window && !menu_open
+/// The opening grace period only covers the case where the panel has not
+/// received the foreground yet; once it had it, a real focus loss closes at once.
+fn close_on_deactivate(
+    elapsed: Duration,
+    own_window: bool,
+    menu_open: bool,
+    had_foreground: bool,
+) -> bool {
+    !own_window && !menu_open && (had_foreground || elapsed >= OPEN_GRACE)
+}
+
+/// The outside-click poll only runs while the panel is not the foreground window.
+fn should_poll(panel_foreground: bool, closing: bool) -> bool {
+    !panel_foreground && !closing
+}
+
+/// Re-trying to take the foreground is limited to the "not obtained yet" case.
+fn should_retry_foreground(had_foreground: bool, elapsed: Duration, flagged: bool) -> bool {
+    !had_foreground && (flagged || elapsed < OPEN_GRACE)
+}
+
+/// Poll verdict: a foreground switch to a foreign window after the opening grace
+/// period, or a fresh mouse press outside the panel.
+fn poll_closes(past_grace: bool, foreground_switched: bool, pressed: bool, outside: bool) -> bool {
+    (past_grace && foreground_switched) || (pressed && outside)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Foreground {
+    Panel,
+    Nobody,
+    OwnThread,
+    Other,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MenuEnd {
+    /// The panel is active again.
+    Active,
+    /// Nothing took the focus but the panel could not get it either; polling continues.
+    Unfocused,
+    /// The user moved on (another window or a click outside); close the panel.
+    Lost,
+}
+
+fn menu_end_lost(selected: bool, foreground: Foreground, cursor_in_panel: bool) -> bool {
+    foreground == Foreground::Other || (!selected && !cursor_in_panel)
+}
+
+fn foreground_of(panel: HWND) -> Foreground {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() {
+            Foreground::Nobody
+        } else if fg == panel {
+            Foreground::Panel
+        } else if GetWindowThreadProcessId(fg, None) == GetCurrentThreadId() {
+            Foreground::OwnThread
+        } else {
+            Foreground::Other
+        }
+    }
+}
+
+fn set_poll_timer(hwnd: HWND, run: bool) -> bool {
+    unsafe {
+        if run {
+            SetTimer(Some(hwnd), POLL_TIMER, 100, None) != 0
+        } else {
+            let _ = KillTimer(Some(hwnd), POLL_TIMER);
+            true
+        }
+    }
 }
 
 fn post(code: usize, value: isize) {
@@ -94,7 +167,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
-        WM_ACTIVATE if wp.0 & 0xffff == WA_INACTIVE as usize => {
+        WM_ACTIVATE if wp.0 & 0xffff != WA_INACTIVE as usize => {
+            change_window_state(hwnd, |state| {
+                state.foreground_obtained = true;
+                state.retry_foreground = false;
+            });
+            let _ = set_poll_timer(hwnd, false);
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
             let next = HWND(lp.0 as *mut _);
             let own_window = !next.is_invalid()
                 && unsafe { GetWindowThreadProcessId(next, None) == GetCurrentThreadId() };
@@ -102,10 +183,21 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 && let Some(opened_at) = state.opened_at
             {
                 let elapsed = opened_at.elapsed();
-                if close_on_deactivate(elapsed, own_window, state.menu_open) {
+                if close_on_deactivate(
+                    elapsed,
+                    own_window,
+                    state.menu_open,
+                    state.foreground_obtained,
+                ) {
                     post(FOCUS_LOST, hwnd.0 as isize);
-                } else if elapsed < OPEN_GRACE && !state.menu_open {
+                } else if should_retry_foreground(state.foreground_obtained, elapsed, false)
+                    && !state.menu_open
+                {
                     change_window_state(hwnd, |state| state.retry_foreground = true);
+                }
+                change_window_state(hwnd, |state| state.foreground_obtained = false);
+                if should_poll(false, state.closing) {
+                    let _ = set_poll_timer(hwnd, true);
                 }
             }
             LRESULT(0)
@@ -413,6 +505,7 @@ pub struct Panel {
     acrylic: bool,
     motion: Motion,
     buttons: u8,
+    baseline_foreground: isize,
 }
 impl Panel {
     pub fn open(anchor: POINT) -> Result<Self> {
@@ -448,6 +541,8 @@ impl Panel {
                 opened_at: None,
                 menu_open: false,
                 retry_foreground: false,
+                foreground_obtained: false,
+                closing: false,
             }));
             let acrylic = configure_backdrop(hwnd);
             Ok(Self {
@@ -468,6 +563,7 @@ impl Panel {
                 acrylic,
                 motion: Motion::Hidden,
                 buttons: 0,
+                baseline_foreground: 0,
             })
         }
     }
@@ -597,10 +693,11 @@ impl Panel {
         self.buttons = mouse_buttons();
         let _ = self.present();
         unsafe {
+            self.baseline_foreground = GetForegroundWindow().0 as isize;
             let _ = ShowWindow(self.hwnd, SW_SHOW);
             let foreground = self.activate();
             anyhow::ensure!(
-                SetTimer(Some(self.hwnd), POLL_TIMER, 100, None) != 0,
+                set_poll_timer(self.hwnd, should_poll(foreground, false)),
                 "Panel odak zamanlayıcısı oluşturulamadı"
             );
             if SetTimer(Some(self.hwnd), FADE_TIMER, 16, None) == 0 {
@@ -628,41 +725,63 @@ impl Panel {
             return false;
         }
         unsafe {
-            let retry = window_state(self.hwnd).is_some_and(|state| {
-                state.retry_foreground
-                    || state
-                        .opened_at
-                        .is_some_and(|opened_at| opened_at.elapsed() < OPEN_GRACE)
-            });
-            change_window_state(self.hwnd, |state| state.retry_foreground = false);
             if GetForegroundWindow() == self.hwnd {
+                let _ = set_poll_timer(self.hwnd, false);
                 return false;
             }
+            let state = window_state(self.hwnd);
+            let elapsed = state
+                .and_then(|state| state.opened_at)
+                .map_or(Duration::MAX, |opened_at| opened_at.elapsed());
+            let retry = state.is_some_and(|state| {
+                should_retry_foreground(state.foreground_obtained, elapsed, state.retry_foreground)
+            });
+            change_window_state(self.hwnd, |state| state.retry_foreground = false);
             if retry {
                 self.activate();
             }
-            if !pressed || GetForegroundWindow() == self.hwnd {
+            let fg = GetForegroundWindow();
+            if fg == self.hwnd {
                 return false;
             }
+            let switched = !fg.is_invalid()
+                && fg.0 as isize != self.baseline_foreground
+                && GetWindowThreadProcessId(fg, None) != GetCurrentThreadId();
             let mut point = POINT::default();
             let mut bounds = RECT::default();
-            GetCursorPos(&mut point).is_ok()
+            let outside = GetCursorPos(&mut point).is_ok()
                 && GetWindowRect(self.hwnd, &mut bounds).is_ok()
-                && !PtInRect(&bounds, point).as_bool()
+                && !PtInRect(&bounds, point).as_bool();
+            poll_closes(elapsed >= OPEN_GRACE, switched, pressed, outside)
         }
     }
     pub fn begin_menu(&self) {
         change_window_state(self.hwnd, |state| state.menu_open = true);
         self.activate();
     }
-    pub fn end_menu(&mut self) -> bool {
-        let foreground = self.activate();
+    pub fn end_menu(&mut self, selected: bool) -> MenuEnd {
         self.buttons = mouse_buttons();
         change_window_state(self.hwnd, |state| {
             state.menu_open = false;
             state.retry_foreground = false;
         });
-        foreground
+        let cursor_in_panel = unsafe {
+            let mut point = POINT::default();
+            let mut bounds = RECT::default();
+            GetCursorPos(&mut point).is_ok()
+                && GetWindowRect(self.hwnd, &mut bounds).is_ok()
+                && PtInRect(&bounds, point).as_bool()
+        };
+        if menu_end_lost(selected, foreground_of(self.hwnd), cursor_in_panel) {
+            return MenuEnd::Lost;
+        }
+        let foreground = self.activate();
+        let _ = set_poll_timer(self.hwnd, should_poll(foreground, self.closing()));
+        if foreground {
+            MenuEnd::Active
+        } else {
+            MenuEnd::Unfocused
+        }
     }
     pub fn closing(&self) -> bool {
         matches!(self.motion, Motion::Closing(..))
@@ -681,6 +800,7 @@ impl Panel {
             return false;
         }
         self.tip = None;
+        change_window_state(self.hwnd, |state| state.closing = true);
         self.motion = Motion::Closing(Instant::now(), self.progress());
         unsafe {
             let _ = KillTimer(Some(self.hwnd), POLL_TIMER);
@@ -776,18 +896,66 @@ mod tests {
 
     #[test]
     fn opening_grace_and_internal_activation_do_not_close_panel() {
+        let ms = Duration::from_millis;
+        // Foreground not obtained yet: the grace period applies.
+        assert!(!close_on_deactivate(ms(299), false, false, false));
+        assert!(close_on_deactivate(ms(300), false, false, false));
+        // Foreground obtained: a real focus loss closes immediately.
+        assert!(close_on_deactivate(ms(10), false, false, true));
         assert!(!close_on_deactivate(
-            Duration::from_millis(299),
+            Duration::from_secs(1),
+            true,
             false,
-            false
+            true
         ));
-        assert!(close_on_deactivate(
-            Duration::from_millis(300),
+        assert!(!close_on_deactivate(
+            Duration::from_secs(1),
             false,
-            false
+            true,
+            true
         ));
-        assert!(!close_on_deactivate(Duration::from_secs(1), true, false));
-        assert!(!close_on_deactivate(Duration::from_secs(1), false, true));
+    }
+
+    #[test]
+    fn foreground_retry_only_when_not_obtained() {
+        let ms = Duration::from_millis;
+        assert!(should_retry_foreground(false, ms(10), false));
+        assert!(should_retry_foreground(false, ms(900), true));
+        assert!(!should_retry_foreground(false, ms(900), false));
+        assert!(!should_retry_foreground(true, ms(10), true));
+    }
+
+    #[test]
+    fn poll_runs_only_while_panel_is_not_foreground() {
+        assert!(!should_poll(true, false));
+        assert!(should_poll(false, false));
+        assert!(!should_poll(false, true));
+    }
+
+    #[test]
+    fn poll_closes_on_foreign_foreground_or_outside_press() {
+        assert!(poll_closes(true, true, false, false));
+        assert!(!poll_closes(false, true, false, false));
+        assert!(poll_closes(false, false, true, true));
+        assert!(!poll_closes(true, false, true, false));
+        assert!(!poll_closes(true, false, false, true));
+    }
+
+    #[test]
+    fn menu_end_decision() {
+        use Foreground::*;
+        // Esc with the cursor still on the panel keeps it open.
+        assert!(!menu_end_lost(false, Panel, true));
+        assert!(!menu_end_lost(false, Nobody, true));
+        assert!(!menu_end_lost(false, OwnThread, true));
+        // A selected command keeps it open.
+        assert!(!menu_end_lost(true, Panel, false));
+        // Click outside without a selection closes it.
+        assert!(menu_end_lost(false, Panel, false));
+        assert!(menu_end_lost(false, Nobody, false));
+        // Foreground moved to another thread or process.
+        assert!(menu_end_lost(false, Other, true));
+        assert!(menu_end_lost(true, Other, true));
     }
 
     #[test]
