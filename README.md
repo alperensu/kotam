@@ -1,58 +1,82 @@
-﻿# Kotam
+# Kotam
 
-Kotam, Windows 11 sistem tepsisinde Claude, Codex (ChatGPT), Gemini (Antigravity), Copilot ve Meshy 3B aboneliklerinizin kalan kullanım limitlerini gösteren yerel bir Rust uygulamasıdır. Tepsi simgesinde havuzun en dar geçerli penceresinin kalan yüzdesi görünür. Halka tam kalan limiti, soru işareti bilinmeyen limiti, üç nokta ilk verinin beklenmesini ifade eder.
+[Türkçe](README.tr.md)
 
-Simgeye sol tıklayınca tüm havuzları, pencere bazında kullanım ve sıfırlanma zamanlarını, bütçe modunu ve yeterli geçmiş varsa son 24 saatin gidişatını gösteren panel açılır. Çubukların dikey çizgisi pencerenin geçen zamanını gösterir. Panel uzunsa fare tekerleğiyle kaydırın. Esc veya odak kaybıyla panel kapanır.
+Kotam is a lightweight Windows 11 tray application showing remaining AI subscription quotas, reset times and the last 24 hours of quota history. Installed providers refresh independently. The panel displays the remaining percentage and a line marking the expected remaining quota at an even spending pace.
 
-## Kurulum ve ilk çalıştırma
+![Kotam English panel](docs/panel-en.png)
 
-Windows 11, Rust/Cargo ve mevcut Maestro limit ölçüm betiğiyle kullanılır.
+![Kotam tray icons](docs/icons.png)
+
+Screenshots contain synthetic example data. [Turkish panel screenshot](docs/panel.png).
+
+## Supported providers
+
+| Provider | Detection and data source | Minimum refresh |
+| --- | --- | --- |
+| Claude Code | Local installation directory or credential/cache file. Reads `%USERPROFILE%/.claude/.credentials.json` (OAuth access token and subscription type), calls `GET https://api.anthropic.com/api/oauth/usage` with the OAuth beta header. Falls back to `%USERPROFILE%/.claude.json` → `cachedUsageUtilization`. Cache older than 45 minutes is unknown. Kotam never refreshes expired tokens. HTTP 429 delays attempts for 15 minutes and preserves the last valid reading. | 3 min |
+| Codex | `$CODEX_HOME` (defaults to `%USERPROFILE%/.codex`) or CodexBar snapshot. Reads `%APPDATA%/CodexBar/codex-accounts/snapshots.json` first, then the newest timestamped core rate-limit event in the 40 most recently modified `sessions/**/*.jsonl` files. No network. Measurements older than 45 minutes are unknown. Multiple CodexBar accounts require selection. | Global interval |
+| Antigravity | `agy.exe` on PATH or `%LOCALAPPDATA%/agy/bin/agy.exe`. Runs `agy -p /usage --output-format json` with a 30-second timeout. Accepts successful quota-command responses with no model turns/tokens. | 5 min |
+| GitHub Copilot | `gh.exe` on PATH. Runs `gh api copilot_internal/user --hostname github.com` through the active GitHub CLI account or configured account. Reads premium request counts, reset date and plan. Total timeout is 20 seconds. | 10 min |
+| Meshy | `MESHY_API_KEY` environment variable, then `%USERPROFILE%/.claude.json` → `mcpServers.meshy.env.MESHY_API_KEY`. Calls `GET https://api.meshy.ai/openapi/v1/balance`; displays credits remaining, with a percentage if a monthly allowance is configured. | 10 min |
+| Custom command | User-configured executable and arguments. Reads JSON from standard output with a 30-second timeout. | Configured interval (at least 1 min) |
+
+**Unofficial: uses undocumented endpoints that may change.** Kotam is independent of the service providers. Measurement availability depends on their APIs and local tools.
+
+## Install
+
+Download `kotam.exe` and its SHA-256 checksum from the repository's Releases page. Run the executable. On Windows 11, open **Settings → Personalization → Taskbar → Other system tray icons** and enable Kotam's icons to keep them visible. You can also drag an icon out of the hidden-icons overflow.
+
+To build from source, install Rust (stable, MSVC toolchain), Visual Studio Build Tools with the Desktop development with C++ workload, and Windows SDK.
 
 ```powershell
 cargo build --release
-.\target\release\kotam.exe
+./target/release/kotam.exe
 ```
 
-Bağımlılıkların yerel önbelleği hazırsa çevrimdışı derleme için `cargo build --offline --release` kullanılabilir. Kotam ilk açılışta ayar dosyasını oluşturur ve veri çekimini başlatır. Varsayılan tepsi simgeleri Claude, Codex ve Gemini'dir. Simgeleri görev çubuğunda kalıcı göstermek için **Ayarlar → Kişiselleştirme → Görev çubuğu → Diğer sistem tepsisi simgeleri → Kotam: Açık**. Windows her havuzun simgesini ayrı listeleyebilir.
+## Privacy
 
-Sağ tık menüsünden ayrıntıları açabilir, hemen yenileyebilir, tepsideki havuzları ve yenileme aralığını değiştirebilir veya uyarı bildirimlerini açıp kapatabilirsiniz. Windows ile otomatik başlatma varsayılan olarak kapalıdır. Menüden açıldığında Kotam'ın geçerli çalıştırılabilir dosyasının tam yolunu kullanıcıya ait Run kaydına yazar.
+There is no telemetry or account service. Usage data and history remain on your computer. Claude and Meshy credentials are used in memory for HTTPS requests to their respective endpoints; redirects are disabled. Copilot uses GitHub CLI authentication for github.com. Antigravity uses its own CLI authentication. Kotam opens credential files read-only and never writes tokens, API keys or HTTP error bodies to its logs or history. Custom commands execute locally with your permissions and may have their own network behavior.
 
-## Ayarlar ve geçmiş
+Settings, quota-only history (retained for seven days), notification state and logs are in `%APPDATA%/Kotam/`. The tray menu opens the settings file.
 
-`%APPDATA%\Kotam\ayarlar.toml` dosyası sağ tık menüsünden açılır. Python veya betik yolunu değiştirdikten sonra uygulamayı yeniden başlatın. Menü üzerinden yapılan değişiklikler hemen uygulanır.
+## Settings
 
-| Alan | Varsayılan | Açıklama |
-|---|---|---|
-| `python` | `python` | PATH üzerinden bulunan Python veya tam yürütülebilir dosya yolu. |
-| `limit_py` | Kullanıcı dizini altındaki `.claude/skills/maestro/scripts/limit.py` | Maestro ölçüm betiğinin yolu. |
-| `aralik_dk` | `5` | 2, 5, 10 veya 15 dakika. |
-| `tepside` | `["claude", "codex", "antigravity"]` | Tepside gösterilecek veri kaynağı havuz anahtarları. En az biri seçili olmalı. |
-| `bildirimler` | `true` | Kalan limit %20 ve %10 altına düştüğünde ve limit yenilendiğinde uyarılar. |
-| `windows_ile_baslat` | `false` | Menüyle yönetilen Windows başlangıcı. Geçerli kayıt esas alınır. |
+`%APPDATA%/Kotam/ayarlar.toml` is created on first launch. Restart Kotam after manually editing it. The GUI supports Turkish and English. The settings keys retain their Turkish names.
 
-Geçmiş `%APPDATA%\Kotam\gecmis.jsonl` dosyasında tutulur. Yedi günden eski satırlar açılışta ve günlük olarak budanır. Bildirim eşiklerinin tekrar etmemesi için `bildirimler.json` kullanılır. `kotam.log` 1 MiB ile sınırlıdır ve ham veri kaynağı yanıtını içermez.
+| Key | Meaning |
+| --- | --- |
+| `dil` | `"otomatik"` (Windows UI language), `"tr"`, or `"en"`. |
+| `aralik_dk` | Global refresh interval in minutes: 2, 5, 10 or 15 (default 5). Provider minimums also apply to manual refresh. |
+| `tepside` | Array of pool keys shown in the tray: `claude`, `codex`, `antigravity`, `copilot`, `meshy`. Undetected providers are disabled in the menu. |
+| `bildirimler` | Enable quota notifications (default true). |
+| `windows_ile_baslat` | Start with Windows; managed via the tray menu. |
+| `copilot_gh_kullanici` | Optional GitHub CLI account name. Omit for active account. |
+| `codex_hesap` | Optional CodexBar snapshot account ID. If set, unscoped session fallback is disabled. |
+| `meshy_aylik_kredi` | Optional positive monthly credit allowance. Omit to show only remaining credits. |
+| `[[ozel]]` | Custom providers (none by default). |
 
-## Veri kaynağı
+### Custom commands
 
-Kotam arka planda şu komuta eşdeğer bir Python alt süreci çalıştırır:
+Each command uses `ad` (pool name), `komut` (executable followed by separate arguments), and `aralik_dk` (minimum interval). Use an absolute EXE path or an EXE on PATH. Output must be UTF-8 JSON:
 
-```powershell
-python -I C:/Users/Alperen/.claude/skills/maestro/scripts/limit.py --json --color never
+```json
+{"plan":"Example","windows":[{"name":"Session","used_percent":25,"resets_at":"2026-12-24T01:00:00Z","length_minutes":300}],"warnings":[]}
 ```
 
-Betik ve Python yolları ayarlanabilir. Kotam'ın kendisi kimlik bilgisi dosyalarını okumaz veya anahtarları saklamaz. Alt sürecin kendi kimlik doğrulaması ve veri kaynaklarına erişimi Maestro tarafından yönetilir.
+The timestamp is ISO 8601 with timezone. A missing percentage is unknown; missing duration or reset time hides the pacing marker. A multi-pool object such as `{"claude": {...}, "codex": {...}}` also works. On duplicate pool keys, the last custom source takes precedence.
 
-Bayat, süresi dolmuş, eksik veya ölçülemeyen değerler gri olarak belirtilir. Etkin Codex hesabı doğrulanamıyorsa panelde bunun uyarısı görünür. Google Flow kredileri için okunabilir bir kaynak bulunmadığından ölçüm yapılamaz. Pencere uzunluğu çıkarılamayan limitlerin bütçe modu hesaplanamaz.
+To opt in to an existing `limit.py` script supporting `--json`:
 
-## Örnek veri ve çizim çıktısı
-
-Canlı ölçüm yapmadan örnek JSON'dan PNG üretmek için:
-
-```powershell
-.\target\release\kotam.exe --panel-png .raporlar/gorsel/panel.png --ornek tests/ornekler/ornek-tam.json
-.\target\release\kotam.exe --simge-png .raporlar/gorsel --ornek tests/ornekler/ornek-tam.json
+```toml
+[[ozel]]
+ad = "Limit script"
+komut = ["python.exe", "-I", "D:/tools/limit.py", "--json", "--color", "never"]
+aralik_dk = 10
 ```
 
-Örnek dosyadaki `_ornek_zamani` yalnız çizim için sabit referans zamanıdır. `_ornek_gecmis` örnek gidişat verisini içerir. Örnek veriler kullanıcıya ait canlı limitleri temsil etmez.
+Only configure executables you trust. Keep command output limited to quota data and safe display text.
 
-Tepsi simgeleri 16, 24 ve 32 piksel boyutlarında yazılır. Çizim kipleri ayar, geçmiş, kayıt defteri veya canlı ölçüm betiğine dokunmadan çıkar.
+## Contribute
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development and provider tests. Licensed under [MIT](LICENSE).

@@ -1,0 +1,82 @@
+# Kotam
+
+[English](README.md)
+
+Kotam, yapay zeka aboneliklerinin kalan limitlerini, sıfırlanma zamanlarını ve son 24 saatin limit geçmişini gösteren hafif bir Windows 11 tepsi uygulamasıdır. Kurulu sağlayıcılar bağımsız aralıklarla yenilenir. Panel, kalan yüzdeyi ve eşit harcamada olması gereken kalanı işaretleyen çizgiyi gösterir.
+
+![Kotam Türkçe panel](docs/panel.png)
+
+![Kotam tepsi simgeleri](docs/icons.png)
+
+Ekran görüntülerindeki ölçümler ve geçmiş tamamen sahte örnek verilerdir. [İngilizce panel görüntüsü](docs/panel-en.png).
+
+## Desteklenen sağlayıcılar
+
+| Sağlayıcı | Algılama ve veri kaynağı | En kısa yenileme |
+| --- | --- | --- |
+| Claude Code | Yerel kurulum dizini veya kimlik/önbellek dosyası. `%USERPROFILE%/.claude/.credentials.json` içindeki OAuth belirtecini ve abonelik türünü okur; OAuth beta başlığıyla `GET https://api.anthropic.com/api/oauth/usage` çağırır. Yedek kaynak `%USERPROFILE%/.claude.json` → `cachedUsageUtilization`. 45 dakikayı aşan önbellek bilinmiyor sayılır. Süresi dolan belirteci yenilemez. HTTP 429 denemeleri 15 dakika erteler ve son geçerli ölçümü korur. | 3 dk |
+| Codex | `$CODEX_HOME` (varsayılan `%USERPROFILE%/.codex`) veya CodexBar anlık görüntüsü. Önce `%APPDATA%/CodexBar/codex-accounts/snapshots.json`, sonra son değiştirilmiş 40 `sessions/**/*.jsonl` dosyasındaki en yeni tarihli ana limit olayı. Ağ çağrısı yok. 45 dakikayı aşan ölçümler bilinmiyor sayılır. Birden fazla CodexBar hesabı varsa seçim gerekir. | Genel aralık |
+| Antigravity | PATH'te veya `%LOCALAPPDATA%/agy/bin/agy.exe` konumunda agy. `agy -p /usage --output-format json` komutunu 30 saniye zaman aşımıyla çalıştırır. Model turu/belirteci tüketmeyen başarılı limit komutu yanıtlarını kabul eder. | 5 dk |
+| GitHub Copilot | PATH'te `gh.exe`. Etkin veya ayarlanan GitHub CLI hesabıyla `gh api copilot_internal/user --hostname github.com` çağırır; premium istek hakkı, kalan, sıfırlanma tarihi ve planı okur. Toplam zaman aşımı 20 saniyedir. | 10 dk |
+| Meshy | `MESHY_API_KEY` ortam değişkeni, ardından `%USERPROFILE%/.claude.json` → `mcpServers.meshy.env.MESHY_API_KEY`. `GET https://api.meshy.ai/openapi/v1/balance` çağırır. Kalan kredileri, aylık hak ayarlanmışsa yüzdeyi gösterir. | 10 dk |
+| Özel komut | Kullanıcı ayarlı çalıştırılabilir dosya ve argümanlar. Standart çıktıdaki JSON'u 30 saniye zaman aşımıyla okur. | Ayarlanan aralık (en az 1 dk) |
+
+**Gayriresmî uygulama. Değişebilen, belgelenmemiş uç noktaları kullanır.** Kotam sağlayıcılardan bağımsızdır. Ölçümlerin kullanılabilirliği sağlayıcıların API'lerine ve yerel araçlarına bağlıdır.
+
+## Kurulum
+
+Deponun Releases sayfasından `kotam.exe` ve SHA-256 sağlama dosyasını indirin. Exe'yi çalıştırın. Windows 11'de simgeleri görünür tutmak için **Ayarlar → Kişiselleştirme → Görev Çubuğu → Diğer sistem tepsisi simgeleri** bölümünden Kotam simgelerini etkinleştirin. Gizli simgeler alanından tepsiye sürüklemek de mümkündür.
+
+Kaynaktan derlemek için Rust (stable, MSVC), C++ ile masaüstü geliştirme iş yüküyle Visual Studio Build Tools ve Windows SDK kurun.
+
+```powershell
+cargo build --release
+./target/release/kotam.exe
+```
+
+## Gizlilik
+
+Telemetri veya hesap sunucusu yoktur. Kullanım verileri ve geçmiş bilgisayarınızda kalır. Claude ve Meshy kimlik verileri bellekte kendi HTTPS uç noktaları için kullanılır; yönlendirmeler kapalıdır. Copilot, github.com için GitHub CLI kimlik doğrulamasını, Antigravity ise kendi CLI kimlik doğrulamasını kullanır. Kotam kimlik dosyalarını salt okunur açar; belirteçleri, API anahtarlarını ve HTTP hata gövdelerini günlüğe veya geçmişe yazmaz. Özel komutlar sizin izinlerinizle çalışır ve kendi ağ erişimine sahip olabilir.
+
+Ayarlar, limit ölçümlerinin yedi günlük geçmişi, bildirim durumu ve günlükler `%APPDATA%/Kotam/` altındadır. Ayar dosyası tepsi menüsünden açılabilir.
+
+## Ayarlar
+
+`%APPDATA%/Kotam/ayarlar.toml` ilk açılışta oluşturulur. Dosyayı elle düzenledikten sonra Kotam'ı yeniden başlatın. Arayüz Türkçe ve İngilizcedir. Ayar anahtarları Türkçe olarak korunmuştur.
+
+| Anahtar | Anlamı |
+| --- | --- |
+| `dil` | `"otomatik"` (Windows arayüz dili), `"tr"` veya `"en"`. |
+| `aralik_dk` | Genel yenileme aralığı, dakika: 2, 5, 10 veya 15 (varsayılan 5). Elle yenilemede de sağlayıcı alt sınırları geçerlidir. |
+| `tepside` | Tepside gösterilen havuz anahtarları: `claude`, `codex`, `antigravity`, `copilot`, `meshy`. Algılanmayan sağlayıcılar menüde pasiftir. |
+| `bildirimler` | Limit bildirimlerini etkinleştirir (varsayılan true). |
+| `windows_ile_baslat` | Windows ile başlatma; tepsi menüsünden yönetilir. |
+| `copilot_gh_kullanici` | İsteğe bağlı GitHub CLI hesabı. Boşsa etkin hesap. |
+| `codex_hesap` | İsteğe bağlı CodexBar hesap kimliği. Seçildiğinde hesapsız oturum yedeği kullanılmaz. |
+| `meshy_aylik_kredi` | İsteğe bağlı pozitif aylık kredi hakkı. Boşsa yalnız kalan kredi gösterilir. |
+| `[[ozel]]` | İsteğe bağlı özel sağlayıcılar (varsayılan yok). |
+
+### Özel komutlar
+
+Her komut `ad` (havuz adı), `komut` (çalıştırılabilir dosya ve ayrı argümanlar) ve `aralik_dk` (en kısa aralık) alanlarını kullanır. Tam EXE yolu veya PATH'teki EXE kullanın. Çıktı UTF-8 JSON olmalıdır.
+
+```json
+{"plan":"Örnek","windows":[{"name":"Oturum","used_percent":25,"resets_at":"2026-12-24T01:00:00Z","length_minutes":300}],"warnings":[]}
+```
+
+Tarih saat dilimi içeren ISO 8601 biçimindedir. Yüzde yoksa bilinmiyor kabul edilir; pencere uzunluğu veya sıfırlanma tarihi eksikse zaman işareti gizlenir. `{"claude": {...}, "codex": {...}}` gibi çok havuzlu nesne de desteklenir. Aynı havuz anahtarı için son ayarlanan özel kaynak önceliklidir.
+
+`--json` destekleyen mevcut bir `limit.py` betiğini isteğe bağlı kullanmak için:
+
+```toml
+[[ozel]]
+ad = "Limit betiği"
+komut = ["python.exe", "-I", "D:/tools/limit.py", "--json", "--color", "never"]
+aralik_dk = 10
+```
+
+Yalnız güvendiğiniz çalıştırılabilir dosyaları ayarlayın. Çıktıda limit verileri ve güvenli arayüz metinleri kullanın.
+
+## Katkı
+
+Geliştirme ve sağlayıcı testleri için [CONTRIBUTING.md](CONTRIBUTING.md). [MIT](LICENSE) lisansı ile dağıtılır.

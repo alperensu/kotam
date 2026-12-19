@@ -1,0 +1,1 @@
+{"status":"SUCCESS","num_turns":0,"usage":{"total_tokens":0},"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","remaining_fraction":0.75,"reset_time":"2026-12-19T23:00:00Z"}]}]}}}

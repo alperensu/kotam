@@ -1,0 +1,263 @@
+use super::*;
+
+pub struct Claude {
+    pub credentials: PathBuf,
+    pub cache: PathBuf,
+    pub retry_at: Option<Time>,
+    pub last: Option<Pool>,
+}
+impl Claude {
+    pub fn new(home: &Path) -> Self {
+        Self {
+            credentials: home.join(".claude/.credentials.json"),
+            cache: home.join(".claude.json"),
+            retry_at: None,
+            last: None,
+        }
+    }
+    fn live(&self, io: &dyn Io, now: Time, oauth: &Value) -> Result<Pool, Error> {
+        if oauth["expiresAt"]
+            .as_f64()
+            .is_some_and(|ms| ms <= now.timestamp_millis() as f64)
+        {
+            return Err(Error::Login);
+        }
+        let token = oauth["accessToken"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or(Error::Login)?;
+        let auth = format!("Bearer {token}");
+        let data = io.get(
+            "https://api.anthropic.com/api/oauth/usage",
+            &[
+                ("Authorization", &auth),
+                ("anthropic-beta", "oauth-2025-04-20"),
+                ("User-Agent", concat!("Kotam/", env!("CARGO_PKG_VERSION"))),
+            ],
+            Duration::from_secs(15),
+        )?;
+        let mut pool = parse_usage(&data);
+        if pool.windows.is_empty() {
+            return Err(Error::Invalid);
+        }
+        pool.plan = plan(&oauth["subscriptionType"]);
+        measured_age(&mut pool, Some(now), now);
+        Ok(pool)
+    }
+    fn read_one(&mut self, io: &dyn Io, now: Time) -> Pool {
+        if self.retry_at.is_some_and(|t| t > now) {
+            return self.rate_limited(now);
+        }
+        let creds = read_json(&self.credentials).unwrap_or(Value::Null);
+        let oauth = &creds["claudeAiOauth"];
+        match self.live(io, now, oauth) {
+            Ok(pool) => {
+                if pool.narrowest(now).is_some() {
+                    self.last = Some(pool.clone());
+                }
+                pool
+            }
+            Err(Error::Http(429)) => {
+                self.retry_at = Some(now + chrono::Duration::minutes(15));
+                if self.last.is_none() {
+                    let cached = self.cached(now, oauth);
+                    if cached.narrowest(now).is_some() {
+                        self.last = Some(cached);
+                    }
+                }
+                self.rate_limited(now)
+            }
+            Err(error) => {
+                let mut pool = self.cached(now, oauth);
+                pool.warnings.push(match error {
+                    Error::Http(401 | 403) | Error::Login => Error::Login.to_string(),
+                    other => other.to_string(),
+                });
+                pool
+            }
+        }
+    }
+    fn cached(&self, now: Time, oauth: &Value) -> Pool {
+        let data = read_json(&self.cache).unwrap_or(Value::Null);
+        let cache = &data["cachedUsageUtilization"];
+        let mut pool = parse_usage(&cache["utilization"]);
+        pool.plan = plan(&oauth["subscriptionType"]);
+        let stamp = cache["fetchedAtMs"]
+            .as_f64()
+            .and_then(|ms| epoch(ms / 1000.0));
+        measured_age(&mut pool, stamp, now);
+        if pool.windows.is_empty() {
+            pool.warnings.push("no cachedUsageUtilization".into());
+        }
+        pool
+    }
+    fn rate_limited(&self, now: Time) -> Pool {
+        let mut pool = self
+            .last
+            .clone()
+            .unwrap_or_else(|| unknown("claude", "invalid data"));
+        pool.age = pool
+            .observed
+            .map(|t| (now - t).num_seconds().max(0) as f64 / 60.0);
+        pool.warnings.push("HTTP 429".into());
+        pool
+    }
+}
+impl Provider for Claude {
+    fn key(&self) -> &str {
+        "claude"
+    }
+    fn detect(&self) -> bool {
+        self.credentials.is_file()
+            || self.cache.is_file()
+            || self.credentials.parent().is_some_and(Path::is_dir)
+    }
+    fn interval(&self) -> Duration {
+        Duration::from_secs(180)
+    }
+    fn read(&mut self, io: &dyn Io, now: Time) -> Vec<Pool> {
+        vec![self.read_one(io, now)]
+    }
+}
+fn parse_usage(value: &Value) -> Pool {
+    let mut pool = Pool {
+        key: "claude".into(),
+        ..Default::default()
+    };
+    if let Some(map) = value.as_object() {
+        let mut keys = vec!["five_hour", "seven_day"];
+        keys.extend(
+            map.keys()
+                .map(String::as_str)
+                .filter(|k| !["five_hour", "seven_day"].contains(k)),
+        );
+        for key in keys {
+            let source = &value[key];
+            if source["utilization"].is_null() {
+                continue;
+            }
+            let name = match key {
+                "five_hour" => "5-hour".into(),
+                "seven_day" => "7-day".into(),
+                _ => key
+                    .replace("seven_day", "7-day")
+                    .replace("five_hour", "5-hour")
+                    .replace('_', " "),
+            };
+            let reset = iso(&source["resets_at"]);
+            let mut w = window(name, percent(&source["utilization"]), reset);
+            w.unknown |= !source["resets_at"].is_null() && reset.is_none();
+            pool.windows.push(w);
+        }
+    }
+    reject_all_zero(&mut pool);
+    pool
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Fake {
+        calls: AtomicUsize,
+        fail: bool,
+    }
+    impl Io for Fake {
+        fn get(&self, url: &str, headers: &[(&str, &str)], _: Duration) -> Result<Value, Error> {
+            assert_eq!(url, "https://api.anthropic.com/api/oauth/usage");
+            assert!(headers.contains(&("Authorization", "Bearer test-token")));
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            if self.fail {
+                Err(Error::Http(429))
+            } else {
+                Ok(
+                    serde_json::from_str(include_str!("../../tests/ornekler/claude-usage.json"))
+                        .unwrap(),
+                )
+            }
+        }
+        fn run(
+            &self,
+            _: &Path,
+            _: &[&str],
+            _: &[(&str, Option<&str>)],
+            _: Duration,
+        ) -> Result<String, Error> {
+            panic!("unexpected command")
+        }
+    }
+    fn fixture() -> Claude {
+        Claude {
+            credentials: "tests/ornekler/claude-credentials.json".into(),
+            cache: "tests/ornekler/nonexistent.json".into(),
+            retry_at: None,
+            last: None,
+        }
+    }
+    fn now() -> Time {
+        "2026-12-19T20:00:00Z".parse().unwrap()
+    }
+    #[test]
+    fn live_and_backoff() {
+        let mut source = fixture();
+        assert!(source.detect());
+        let mut fake = Fake {
+            calls: AtomicUsize::new(0),
+            fail: false,
+        };
+        let pool = source.read_one(&fake, now());
+        assert_eq!(pool.plan, "Max");
+        assert_eq!(pool.windows[0].left(now()), Some(78.0));
+        fake.fail = true;
+        let later = now() + chrono::Duration::minutes(3);
+        assert_eq!(
+            source.read_one(&fake, later).windows[0].left(later),
+            Some(78.0)
+        );
+        let later = later + chrono::Duration::minutes(14);
+        assert_eq!(source.read_one(&fake, later).age, Some(17.0));
+        assert_eq!(fake.calls.load(Ordering::Relaxed), 2);
+        source.read_one(&fake, later + chrono::Duration::minutes(1));
+        assert_eq!(fake.calls.load(Ordering::Relaxed), 3);
+    }
+    #[test]
+    fn expired_token_and_missing_fields() {
+        let source = fixture();
+        let fake = Fake {
+            calls: AtomicUsize::new(0),
+            fail: false,
+        };
+        let oauth = serde_json::json!({"accessToken":"test-token","expiresAt":1});
+        assert_eq!(source.live(&fake, now(), &oauth).unwrap_err(), Error::Login);
+        assert_eq!(fake.calls.load(Ordering::Relaxed), 0);
+        assert!(parse_usage(&Value::Null).windows.is_empty());
+        assert!(
+            parse_usage(&serde_json::json!({"five_hour":{"utilization":"bad"}})).windows[0].unknown
+        );
+        assert!(!Error::Login.to_string().contains("test-token"));
+    }
+    #[test]
+    fn cache_staleness_and_invalid_file() {
+        let mut source = fixture();
+        source.cache = "tests/ornekler/claude-cache.json".into();
+        let cache = read_json(&source.cache).unwrap();
+        let stamp = epoch(
+            cache["cachedUsageUtilization"]["fetchedAtMs"]
+                .as_f64()
+                .unwrap()
+                / 1000.0,
+        )
+        .unwrap();
+        assert!(
+            source
+                .cached(stamp + chrono::Duration::minutes(1), &Value::Null)
+                .narrowest(stamp)
+                .is_some()
+        );
+        let stale = source.cached(stamp + chrono::Duration::minutes(46), &Value::Null);
+        assert!(stale.windows.iter().all(|w| w.unknown));
+        source.cache = "tests/ornekler/malformed.json".into();
+        assert!(source.cached(now(), &Value::Null).windows.is_empty());
+        assert!(!Claude::new(Path::new("tests/ornekler/absent")).detect());
+    }
+}

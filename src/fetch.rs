@@ -1,10 +1,8 @@
-use crate::{
-    model::{self, Snapshot},
-    storage::Config,
-};
+use crate::providers::Error;
 use std::{
     io::Read,
     os::windows::{io::AsRawHandle, process::CommandExt},
+    path::Path,
     process::{Command, Stdio},
     sync::mpsc,
     time::{Duration, Instant},
@@ -45,25 +43,39 @@ impl Drop for Job {
     }
 }
 
-pub fn fetch(config: &Config) -> anyhow::Result<Snapshot> {
-    let job = Job::new()?;
+pub fn run_command(
+    program: &Path,
+    args: &[&str],
+    env: &[(&str, Option<&str>)],
+    timeout: Duration,
+) -> Result<String, Error> {
+    let job = Job::new().map_err(|_| Error::Process)?;
     let start = Instant::now();
-    let timeout = Duration::from_secs(90);
-    let mut child = Command::new(&config.python)
-        .arg("-I")
-        .arg(&config.limit_py)
-        .args(["--json", "--color", "never"])
+    let mut command = Command::new(program);
+    command.args(args);
+    for (key, value) in env {
+        if let Some(value) = value {
+            command.env(key, value);
+        } else {
+            command.env_remove(key);
+        }
+    }
+    command.env("GH_PROMPT_DISABLED", "1");
+    if let Some(home) = dirs::home_dir() {
+        command.current_dir(home);
+    }
+    let mut child = command
         .creation_flags(CREATE_NO_WINDOW.0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|_| anyhow::anyhow!("Veri kaynağı başlatılamadı"))?;
+        .map_err(|_| Error::Process)?;
     let process = HANDLE(child.as_raw_handle());
     if unsafe { AssignProcessToJobObject(job.0, process) }.is_err() {
         let _ = child.kill();
         let _ = child.wait();
-        anyhow::bail!("Veri kaynağı süreç grubuna atanamadı");
+        return Err(Error::Process);
     }
     let stdout = child.stdout.take().expect("stdout pipe");
     let (tx, rx) = mpsc::sync_channel(1);
@@ -76,18 +88,17 @@ pub fn fetch(config: &Config) -> anyhow::Result<Snapshot> {
     if unsafe { WaitForSingleObject(process, remaining.as_millis() as u32) } != WAIT_OBJECT_0 {
         drop(job);
         let _ = child.wait();
-        anyhow::bail!("Veri kaynağı zaman aşımı veya süreç hatası");
+        return Err(Error::Timeout);
     }
-    if !child.wait()?.success() {
-        anyhow::bail!("Veri kaynağı başarısız");
+    if !child.wait().map_err(|_| Error::Process)?.success() {
+        return Err(Error::Process);
     }
     let bytes = rx
         .recv_timeout(timeout.saturating_sub(start.elapsed()))
-        .map_err(|_| anyhow::anyhow!("Veri okuma zaman aşımı"))??;
+        .map_err(|_| Error::Timeout)?
+        .map_err(|_| Error::Process)?;
     if bytes.len() > 4 * 1024 * 1024 {
-        anyhow::bail!("Veri boyutu sınırı aşıldı");
+        return Err(Error::Invalid);
     }
-    let text =
-        std::str::from_utf8(&bytes).map_err(|_| anyhow::anyhow!("Geçersiz veri kodlaması"))?;
-    model::parse(text, chrono::Utc::now()).map_err(|_| anyhow::anyhow!("Geçersiz JSON verisi"))
+    String::from_utf8(bytes).map_err(|_| Error::Invalid)
 }

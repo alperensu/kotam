@@ -1,3 +1,4 @@
+use crate::i18n;
 use crate::model::{self, Mode, Pool, Snapshot, Time};
 use crate::storage::{self, History};
 use ab_glyph::{Font, FontVec, ScaleFont, VariableFont, point};
@@ -169,8 +170,38 @@ pub fn icon(fonts: &mut Fonts, p: &Pool, now: Time, initial: bool, size: u32) ->
     let mut pm = Pixmap::new(size, size).unwrap();
     let n = size as f32;
     round(&mut pm, (0.0, 0.0, n, n), 2.0, CANVAS, 1.0);
+    if p.key == "kotam" {
+        round(
+            &mut pm,
+            (n * 0.15, n * 0.38, n * 0.7, n * 0.24),
+            2.0,
+            RAISED,
+            1.0,
+        );
+        round(
+            &mut pm,
+            (n * 0.15, n * 0.38, n * 0.42, n * 0.24),
+            2.0,
+            OK,
+            1.0,
+        );
+        round(&mut pm, (n * 0.5, n * 0.29, 1.0, n * 0.42), 0.0, TEXT, 1.0);
+        return pm;
+    }
     let left = p.narrowest(now).and_then(|w| w.left(now));
-    let color = if initial { UNKNOWN } else { status(left) };
+    let credit_balance = p
+        .windows
+        .iter()
+        .find(|w| p.key == "meshy" && w.entitlement.is_none() && !w.unlimited)
+        .and_then(|w| w.remaining);
+    let unlimited = p.windows.iter().any(|w| w.unlimited);
+    let color = if initial {
+        UNKNOWN
+    } else if credit_balance.is_some() || unlimited {
+        OK
+    } else {
+        status(left)
+    };
     if !initial && left == Some(100.0) {
         let r = n * 0.29;
         if let Some(path) = PathBuilder::from_circle(n / 2.0, n / 2.0 + 1.0, r) {
@@ -188,10 +219,22 @@ pub fn icon(fonts: &mut Fonts, p: &Pool, now: Time, initial: bool, size: u32) ->
     } else {
         let label = if initial {
             "…".into()
+        } else if unlimited {
+            "∞".into()
+        } else if let Some(balance) = credit_balance {
+            if balance >= 1000.0 {
+                format!("{:.0}k", balance / 1000.0)
+            } else {
+                format!("{balance:.0}")
+            }
         } else {
             left.map_or_else(|| "?".into(), |v| format!("{:.0}", v.min(99.0)))
         };
-        let px = n * 0.62;
+        let px = n * if label.chars().count() > 2 {
+            0.46
+        } else {
+            0.62
+        };
         let width = fonts.width(&label, px, 700.0);
         fonts.draw(
             &mut pm,
@@ -286,7 +329,7 @@ impl Draw<'_> {
         for (x, value) in values {
             if let Some(v) = value {
                 let (x, y) = (
-                    28.0 + 324.0 * (*x as f32).clamp(0.0, 1.0),
+                    28.0 + 278.0 * (*x as f32).clamp(0.0, 1.0),
                     y - self.offset + 24.0 * (1.0 - (*v as f32) / 100.0),
                 );
                 if connected {
@@ -318,7 +361,9 @@ impl Draw<'_> {
         let mode_x = 352.0 - self.fonts.width(mode.label(), 12.0, 400.0);
         let name = model::pool_name(&p.key);
         self.text(name, 44.0, y, 13.0, 600.0, TEXT);
-        self.text(mode.label(), mode_x, y, 12.0, 400.0, mode_color(mode));
+        if mode != Mode::Unknown {
+            self.text(mode.label(), mode_x, y, 12.0, 400.0, mode_color(mode));
+        }
         let plan_x = 44.0 + self.fonts.width(name, 13.0, 600.0) + 8.0;
         if !p.plan.is_empty() {
             if plan_x + self.fonts.width(&p.plan, 12.0, 400.0) <= mode_x - 8.0 {
@@ -330,7 +375,7 @@ impl Draw<'_> {
         }
         y += 30.0;
         if p.windows.is_empty() {
-            self.text("bilinmiyor", 28.0, y, 12.0, 400.0, UNKNOWN);
+            self.text(i18n::t("unknown"), 28.0, y, 12.0, 400.0, UNKNOWN);
             y += 16.0;
         }
         for (i, w) in p.windows.iter().enumerate() {
@@ -340,8 +385,8 @@ impl Draw<'_> {
             let left = w.left(now);
             if w.extra() {
                 let label = left.map_or_else(
-                    || "Ek kullanım bilinmiyor".into(),
-                    |v| format!("Ek kullanım %{:.0} kullanıldı", 100.0 - v),
+                    || i18n::t("extra_unknown").into(),
+                    |v| i18n::extra(100.0 - v),
                 );
                 self.text(
                     &label,
@@ -354,7 +399,19 @@ impl Draw<'_> {
                 y += 16.0;
                 continue;
             }
-            let label = left.map_or_else(|| "bilinmiyor".into(), |v| format!("%{v:.0} kaldı"));
+            if w.unlimited || (p.key == "meshy" && w.entitlement.is_none() && w.remaining.is_some())
+            {
+                let label = if w.unlimited {
+                    i18n::t("unlimited").into()
+                } else {
+                    i18n::count(w.remaining.unwrap_or_default(), None, true)
+                };
+                self.text(&w.label(), 28.0, y, 12.0, 400.0, MUTE);
+                self.right(&label, 352.0, y, 16.0, 600.0, TEXT);
+                y += 24.0;
+                continue;
+            }
+            let label = left.map_or_else(|| i18n::t("unknown").into(), i18n::remaining);
             let value_px = if left.is_some() { 20.0 } else { 12.0 };
             let available = 324.0 - self.fonts.width(&label, value_px, 600.0) - 8.0;
             let end = self.wrap(&w.label(), 28.0, y + 4.0, available.max(32.0), MUTE);
@@ -369,19 +426,12 @@ impl Draw<'_> {
             y = (y + 28.0).max(end + 4.0);
             self.rect(28.0, y, 324.0, 6.0, 4.0, RAISED);
             if let Some(v) = left {
-                self.rect(
-                    28.0,
-                    y,
-                    324.0 * ((100.0 - v) / 100.0) as f32,
-                    6.0,
-                    4.0,
-                    status(left),
-                );
+                self.rect(28.0, y, 324.0 * bar_fraction(v), 6.0, 4.0, status(left));
             }
-            if let Some(v) = w.elapsed(now)
+            if let Some(v) = marker_fraction(w, now)
                 && let Some(pm) = &mut self.pm
                 && let Some(r) = Rect::from_xywh(
-                    (28.0 + 324.0 * v as f32) * self.scale,
+                    (28.0 + 324.0 * v) * self.scale,
                     (y - self.offset - 2.0) * self.scale,
                     self.scale,
                     10.0 * self.scale,
@@ -390,22 +440,17 @@ impl Draw<'_> {
                 pm.fill_rect(r, &paint(TEXT, 179), Transform::identity(), None);
             }
             y += 12.0;
-            if let Some(t) = w.reset {
-                let s = if t > now {
-                    format!(
-                        "Sıfırlanma {} sonra · {}",
-                        model::duration((t - now).num_seconds()),
-                        model::reset_label(t, now)
-                    )
-                } else {
-                    format!("Sıfırlanma geçti · {}", model::reset_label(t, now))
-                };
+            if left.is_none() {
+                self.text(i18n::t("waiting"), 28.0, y, 12.0, 400.0, FAINT);
+                y += 16.0;
+            } else if let Some(t) = w.reset {
+                let s = i18n::reset(t, now);
                 self.text(&s, 28.0, y, 12.0, 400.0, FAINT);
                 y += 16.0;
             }
             if let (Some(n), Some(total), Some(_)) = (w.remaining, w.entitlement, left) {
                 self.text(
-                    &format!("{n:.0}/{total:.0} istek kaldı"),
+                    &i18n::count(n, Some(total), p.key == "meshy"),
                     28.0,
                     y,
                     12.0,
@@ -418,29 +463,44 @@ impl Draw<'_> {
         let trend = storage::trend(history, &p.key, now);
         if trend.iter().filter(|(_, v)| v.is_some()).count() >= 2 {
             y += 12.0;
+            self.text(i18n::t("trend"), 28.0, y, 12.0, 400.0, FAINT);
+            y += 16.0;
             self.graph(&trend, y);
-            y += 24.0;
-        }
-        for warning in &p.warnings {
-            y += 8.0;
-            y = self.wrap(warning, 28.0, y, 324.0, WARN);
-        }
-        if let Some(age) = p.age.filter(|a| *a > 10.0) {
-            y += 8.0;
-            self.text(
-                &format!("veri {age:.0} dk önce"),
-                28.0,
-                y,
+            let current = p.narrowest(now).and_then(|w| w.left(now));
+            self.right(
+                &current.map_or_else(|| "?".into(), i18n::tooltip_percent),
+                352.0,
+                y + 5.0,
                 12.0,
                 400.0,
                 FAINT,
             );
+            y += 24.0;
+        }
+        for warning in &p.warnings {
+            y += 8.0;
+            y = self.wrap(&i18n::warning(warning), 28.0, y, 324.0, WARN);
+        }
+        if let Some(age) = p
+            .observed
+            .map(|t| (now - t).num_seconds().max(0) as f64 / 60.0)
+            .or(p.age)
+            .filter(|a| *a > 10.0 || p.warnings.iter().any(|w| w == "HTTP 429"))
+        {
+            y += 8.0;
+            self.text(&i18n::age(age), 28.0, y, 12.0, 400.0, FAINT);
             y += 16.0;
         }
         y
     }
     fn content(&mut self, s: &Snapshot, history: &[History], now: Time) -> f32 {
         let mut y = 52.0;
+        if s.pools.is_empty() {
+            y = self.wrap(i18n::t("empty"), 16.0, y + 8.0, 348.0, TEXT);
+            y = self.wrap(i18n::t("supported"), 16.0, y + 12.0, 348.0, MUTE);
+            y = self.wrap(i18n::t("custom"), 16.0, y + 12.0, 348.0, FAINT);
+            return y + 16.0;
+        }
         for p in &s.pools {
             let start = y;
             // Measure through the same layout, then paint its background and contents.
@@ -453,15 +513,16 @@ impl Draw<'_> {
             y = end + 8.0;
         }
         y += 4.0;
-        y = self.wrap(
-            "Google Flow kredileri ölçülemiyor (okunabilir kaynak yok)",
-            16.0,
-            y,
-            348.0,
-            FAINT,
-        );
+        y = self.wrap(i18n::t("legend"), 16.0, y, 348.0, FAINT);
         y + 16.0
     }
+}
+fn bar_fraction(left: f64) -> f32 {
+    (left / 100.0).clamp(0.0, 1.0) as f32
+}
+fn marker_fraction(w: &model::Window, now: Time) -> Option<f32> {
+    w.left(now)?;
+    Some((1.0 - w.elapsed(now)?) as f32)
 }
 pub struct PanelImage {
     pub image: Pixmap,
@@ -498,19 +559,26 @@ pub fn panel(
     };
     d.content(s, history, now);
     d.offset = 0.0;
+    if max_scroll > 0.0 {
+        let track = (h - 48.0).max(1.0);
+        let thumb = (track * h / full).max(12.0).min(track);
+        let top = 44.0 + (track - thumb) * scroll.clamp(0.0, max_scroll) / max_scroll;
+        d.rect(373.0, 44.0, 1.0, track, 0.0, HAIRLINE);
+        d.rect(373.0, top, 1.0, thumb, 0.0, FAINT);
+    }
     d.rect(0.0, 0.0, 380.0, 44.0, 0.0, CANVAS);
     d.text("Kotam", 16.0, 16.0, 15.0, 600.0, TEXT);
     let updated = s.measured.map_or_else(
         || {
             if s.pools.iter().any(|p| !p.warnings.is_empty()) {
-                "Veri alınamadı".into()
+                i18n::t("no_data").into()
             } else {
-                "Veri bekleniyor".into()
+                i18n::t("waiting_data").into()
             }
         },
-        |t| format!("Güncellendi {}", model::clock(t)),
+        i18n::updated,
     );
-    let button = if busy { "Yenileniyor…" } else { "Yenile" };
+    let button = i18n::t(if busy { "refreshing" } else { "refresh" });
     let bw = d.fonts.width(button, 12.0, 400.0) + 16.0;
     if hover && !busy {
         d.rect(364.0 - bw, 12.0, bw, 24.0, 4.0, RAISED);
@@ -545,4 +613,47 @@ pub fn icon_rgba(pm: &Pixmap) -> Vec<u8> {
         }
     }
     data
+}
+pub fn icon_sheet(fonts: &mut Fonts, snapshot: &Snapshot, now: Time) -> Pixmap {
+    let mut image = Pixmap::new(380, (snapshot.pools.len().max(1) as u32) * 48 + 16).unwrap();
+    image.fill(Color::from_rgba8(CANVAS[0], CANVAS[1], CANVAS[2], 255));
+    for (index, pool) in snapshot.pools.iter().enumerate() {
+        let y = 8 + index as i32 * 48;
+        fonts.draw(
+            &mut image,
+            model::pool_name(&pool.key),
+            (16.0, y as f32 + 12.0),
+            13.0,
+            600.0,
+            TEXT,
+        );
+        for (x, size) in [(224, 16), (268, 24), (316, 32)] {
+            let pm = icon(fonts, pool, now, false, size);
+            image.draw_pixmap(
+                x,
+                y + (40 - size as i32) / 2,
+                pm.as_ref(),
+                &tiny_skia::PixmapPaint::default(),
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+    image
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn remaining_and_equal_pace_marker() {
+        let now: Time = "2026-12-19T20:00:00Z".parse().unwrap();
+        let w = model::Window {
+            name: "5-hour".into(),
+            used: Some(40.0),
+            reset: Some(now + chrono::Duration::hours(4)),
+            ..Default::default()
+        };
+        assert_eq!(bar_fraction(w.left(now).unwrap()), 0.6);
+        assert_eq!(marker_fraction(&w, now), Some(0.8));
+    }
 }

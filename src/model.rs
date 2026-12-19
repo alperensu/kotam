@@ -1,4 +1,4 @@
-use chrono::{DateTime, Local, Months, Utc};
+use chrono::{DateTime, Months, Utc};
 use serde_json::Value;
 
 pub const KNOWN: [&str; 5] = ["claude", "codex", "antigravity", "copilot", "meshy"];
@@ -15,6 +15,7 @@ pub struct Pool {
     pub key: String,
     pub plan: String,
     pub age: Option<f64>,
+    pub observed: Option<Time>,
     pub warnings: Vec<String>,
     pub windows: Vec<Window>,
 }
@@ -26,6 +27,8 @@ pub struct Window {
     pub reset: Option<Time>,
     pub remaining: Option<f64>,
     pub entitlement: Option<f64>,
+    pub length_minutes: Option<f64>,
+    pub unlimited: bool,
     pub unknown: bool,
 }
 
@@ -51,81 +54,13 @@ fn bad_warning(s: &str) -> bool {
     .iter()
     .any(|p| s.contains(p))
 }
-pub fn translate_warning(s: &str) -> String {
-    let lower = s.to_ascii_lowercase();
-    if lower.contains("active account not verified") {
-        "Etkin hesap doğrulanamadı; oturum ölçümü kullanılıyor".into()
-    } else if lower.contains("live fetch failed") {
-        "Canlı veri alınamadı".into()
-    } else if lower.contains("window expired") {
-        let name = lower
-            .split_once(" window expired")
-            .map(|(name, _)| name)
-            .unwrap_or_default();
-        if name.is_empty() {
-            "Limit penceresinin süresi doldu".into()
-        } else {
-            let window = Window {
-                name: s[..name.len()].into(),
-                ..Default::default()
-            };
-            format!("{} limit penceresinin süresi doldu", window.label())
-        }
-    } else if lower.contains("stale") {
-        "Veri güncelliğini yitirdi".into()
-    } else if lower.contains("could not read cache") {
-        "Önbellek okunamadı".into()
-    } else if lower.contains("no cachedusageutilization") {
-        "Önbellekte kullanım ölçümü bulunamadı; /usage hiç çalışmamış olabilir".into()
-    } else if lower.contains("multiple codexbar accounts") {
-        "Birden fazla CodexBar hesabı var; etkin hesap seçilemedi".into()
-    } else if lower.contains("limitreached sentinel") {
-        "LimitReached bildirimi ölçülmüş bir yüzde içermiyor".into()
-    } else if lower.contains("codexbar fetch failed") {
-        "CodexBar verisi alınamadı; güncel limit bilinmiyor".into()
-    } else if lower.contains("one core window is missing") {
-        "Ana limit pencerelerinden biri eksik; havuzun tamamı ölçülemedi".into()
-    } else if lower.contains("selected codexbar account unavailable") {
-        "Seçili CodexBar hesabına erişilemedi; oturum ölçümü devre dışı".into()
-    } else if lower.contains("no core rate_limits measurement")
-        || lower.contains("latest core rate_limits fields")
-    {
-        "Oturum dosyalarında geçerli limit ölçümü bulunamadı".into()
-    } else if lower.contains("no meshy key") {
-        "Meshy erişim anahtarı veri kaynağında bulunamadı".into()
-    } else if lower.contains("meshy balance unreachable") {
-        "Meshy kredi bakiyesi alınamadı".into()
-    } else if lower.contains("agy not found") {
-        "Antigravity agy komutu bulunamadı".into()
-    } else if lower.contains("agy /usage did not return success")
-        || lower.contains("agy /usage failed")
-    {
-        "Antigravity kullanım verisi alınamadı".into()
-    } else if lower.contains("agy /usage was not handled") {
-        "Antigravity /usage komutunu tanımadı; yanıt yok sayıldı".into()
-    } else if lower.contains("agy /usage returned no known gemini buckets") {
-        "Antigravity yanıtında bilinen Gemini limitleri bulunamadı".into()
-    } else if lower == "gh not found" {
-        "GitHub CLI bulunamadı".into()
-    } else if lower.contains("gh token for the copilot account unavailable") {
-        "Copilot hesabına erişilemedi".into()
-    } else if lower.contains("gh api copilot_internal/user failed")
-        || lower.contains("copilot quota failed")
-    {
-        "Copilot kullanım verisi alınamadı".into()
-    } else if lower.contains("copilot premium quota fields missing") {
-        "Copilot premium limit alanları eksik veya geçersiz".into()
-    } else {
-        s.to_owned()
-    }
-}
 pub fn pool_name(key: &str) -> &str {
     match key {
         "claude" => "Claude",
         "codex" => "Codex (ChatGPT)",
         "antigravity" => "Gemini (Antigravity)",
         "copilot" => "Copilot",
-        "meshy" => "Meshy 3B",
+        "meshy" => "Meshy",
         _ => key,
     }
 }
@@ -173,13 +108,13 @@ pub fn parse(json: &str, now: Time) -> anyhow::Result<Snapshot> {
             "max" => "Max".into(),
             "plus" => "Plus".into(),
             "pro" => "Pro".into(),
-            p => p.replace(" credits", " kredi"),
+            p => p.to_owned(),
         };
         pool.age = v["age_minutes"].as_f64().filter(|n| *n >= 0.0);
         let warnings = strings(&v["warnings"]);
         let pool_unknown =
             v["stale"].as_bool() == Some(true) || v["expired"].as_bool() == Some(true);
-        pool.warnings = warnings.iter().map(|s| translate_warning(s)).collect();
+        pool.warnings = warnings.clone();
         if let Some(windows) = v["windows"].as_array() {
             for w in windows {
                 let Some(name) = w["name"].as_str() else {
@@ -217,19 +152,22 @@ pub fn parse(json: &str, now: Time) -> anyhow::Result<Snapshot> {
                     || reset.is_some_and(|t| t <= now)
                     || (!w["resets_at"].is_null() && reset.is_none())
                     || window_warnings.iter().any(|s| bad_warning(s));
-                pool.warnings
-                    .extend(window_warnings.iter().map(|s| translate_warning(s)));
+                pool.warnings.extend(window_warnings);
                 pool.windows.push(Window {
                     name: name.into(),
                     used,
                     reset,
                     remaining: w["remaining"].as_f64(),
                     entitlement: w["entitlement"].as_f64(),
+                    length_minutes: w["length_minutes"].as_f64(),
+                    unlimited: w["unlimited"].as_bool() == Some(true),
                     unknown,
                 });
             }
         }
-        if pool.key != "meshy" && pool.windows.iter().all(|w| w.used == Some(0.0)) {
+        if ["claude", "codex"].contains(&pool.key.as_str())
+            && pool.windows.iter().all(|w| w.used == Some(0.0))
+        {
             for w in &mut pool.windows {
                 w.unknown = true;
             }
@@ -249,29 +187,12 @@ impl Window {
         self.name.eq_ignore_ascii_case("extra usage") && self.reset.is_none()
     }
     pub fn label(&self) -> String {
-        let low = self.name.to_ascii_lowercase();
-        if low == "extra usage" {
-            "Ek kullanım".into()
-        } else if low == "credits used" {
-            "Kredi".into()
-        } else if low.contains("monthly") {
-            if low.contains("premium") {
-                "Aylık premium".into()
-            } else {
-                self.name.replace("monthly", "aylık")
-            }
-        } else if low == "5-hour" || low == "primary (5-hour)" {
-            "5 saatlik".into()
-        } else if low == "7-day" || low == "weekly (7-day)" || low == "weekly" {
-            "Haftalık".into()
-        } else {
-            self.name
-                .replace("5-hour", "5 saatlik")
-                .replace("7-day", "haftalık")
-                .replace("weekly", "haftalık")
-        }
+        crate::i18n::label(self)
     }
     pub fn length(&self) -> Option<f64> {
+        if let Some(minutes) = self.length_minutes.filter(|n| *n > 0.0) {
+            return Some(minutes * 60.0);
+        }
         let name = self.name.to_ascii_lowercase();
         if name.contains("5-hour") {
             Some(18_000.0)
@@ -298,12 +219,7 @@ pub enum Mode {
 }
 impl Mode {
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Full => "Tam",
-            Self::Balanced => "Dengeli",
-            Self::Eco => "Eko",
-            Self::Unknown => "Dengeli?",
-        }
+        crate::i18n::mode(self)
     }
 }
 impl Pool {
@@ -315,13 +231,11 @@ impl Pool {
     }
     pub fn mode(&self, now: Time) -> Mode {
         let mut pace: Option<f64> = None;
-        let mut unknown = false;
         for w in &self.windows {
             if w.extra() || w.length().is_none() {
                 continue;
             }
             let Some(left) = w.left(now) else {
-                unknown = true;
                 continue;
             };
             if left <= 10.0 {
@@ -334,51 +248,10 @@ impl Pool {
         }
         match pace {
             Some(p) if p < 0.5 => Mode::Eco,
-            _ if unknown => Mode::Unknown,
             Some(p) if p < 1.0 => Mode::Balanced,
             Some(_) => Mode::Full,
             None => Mode::Unknown,
         }
-    }
-}
-pub fn duration(seconds: i64) -> String {
-    let minutes = seconds.max(0) / 60;
-    let days = minutes / 1440;
-    let hours = minutes / 60 % 24;
-    let mins = minutes % 60;
-    if days > 0 {
-        if hours > 0 {
-            format!("{days} gün {hours} sa")
-        } else {
-            format!("{days} gün")
-        }
-    } else if hours > 0 {
-        if mins > 0 {
-            format!("{hours} sa {mins} dk")
-        } else {
-            format!("{hours} sa")
-        }
-    } else {
-        format!("{mins} dk")
-    }
-}
-pub fn clock(t: Time) -> String {
-    t.with_timezone(&Local).format("%H:%M").to_string()
-}
-pub fn reset_label(t: Time, now: Time) -> String {
-    use chrono::Datelike;
-    let local = t.with_timezone(&Local);
-    if (t - now).num_seconds() < 86400 {
-        clock(t)
-    } else {
-        format!(
-            "{} {} {}",
-            local.day(),
-            [
-                "Oca", "Şub", "Mar", "Nis", "May", "Haz", "Tem", "Ağu", "Eyl", "Eki", "Kas", "Ara"
-            ][local.month0() as usize],
-            clock(t)
-        )
     }
 }
 pub fn truncate_utf16(s: &str, limit: usize) -> String {
@@ -394,38 +267,11 @@ pub fn truncate_utf16(s: &str, limit: usize) -> String {
         })
         .collect()
 }
-pub fn tooltip(pool: &Pool, now: Time, initial: bool) -> String {
-    let mut s = short_name(&pool.key).to_owned();
-    if initial {
-        s.push_str(" · …");
-    } else if pool.windows.is_empty() {
-        s.push_str(" · bilinmiyor");
-    }
-    for w in &pool.windows {
-        if initial {
-            break;
-        }
-        let label = if w.label() == "5 saatlik" {
-            "5 saat".into()
-        } else {
-            w.label()
-        };
-        s.push_str(&format!(" · {label}"));
-        if let Some(left) = w.left(now) {
-            s.push_str(&format!(" %{left:.0}"));
-            if let Some(t) = w.reset {
-                s.push_str(&format!(" ({})", duration((t - now).num_seconds())));
-            }
-        } else {
-            s.push_str(" bilinmiyor");
-        }
-    }
-    truncate_utf16(&s, 127)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::{clock, duration, reset_label, tooltip, warning as translate_warning};
+    use chrono::Local;
     fn now() -> Time {
         "2026-12-19T20:00:00Z".parse().unwrap()
     }
@@ -497,6 +343,15 @@ mod tests {
         assert_eq!(p.mode(now()), Mode::Eco);
         p.windows[0].reset = None;
         assert_eq!(p.mode(now()), Mode::Eco);
+    }
+    #[test]
+    fn mode_ignores_unknown_windows() {
+        let mut p = pool(
+            r#"{"claude":{"windows":[{"name":"5-hour","used_percent":22,"resets_at":"2026-12-19T23:00:00Z"},{"name":"weekly","used_percent":99,"resets_at":"2026-12-24T20:00:00Z","stale":true}]}}"#,
+        );
+        assert_eq!(p.mode(now()), Mode::Full);
+        p.windows[0].unknown = true;
+        assert_eq!(p.mode(now()), Mode::Unknown);
     }
     #[test]
     fn time_formats_lengths() {

@@ -1,7 +1,9 @@
 #![windows_subsystem = "windows"]
 mod fetch;
+mod i18n;
 mod model;
 mod panel;
+mod providers;
 mod render;
 mod storage;
 mod sys;
@@ -41,7 +43,7 @@ const WAKE: u32 = WM_APP + 1;
 enum Event {
     Menu(MenuId),
     Tray(POINT),
-    Fetched(Result<Snapshot>),
+    Fetched(usize, Box<dyn providers::Provider>, Vec<Pool>),
 }
 fn send(tx: &Sender<Event>, thread: u32, event: Event) {
     if tx.send(event).is_ok() {
@@ -55,6 +57,9 @@ struct Menus {
     open: MenuItem,
     refresh: MenuItem,
     pool_menu: Submenu,
+    interval_menu: Submenu,
+    language_menu: Submenu,
+    languages: Vec<(&'static str, CheckMenuItem)>,
     pools: BTreeMap<String, CheckMenuItem>,
     intervals: Vec<(u32, CheckMenuItem)>,
     notices: CheckMenuItem,
@@ -65,31 +70,49 @@ struct Menus {
 impl Menus {
     fn new(c: &Config) -> Result<Self> {
         let menu = Menu::new();
-        let open = MenuItem::new("Ayrıntıları aç", true, None);
-        let refresh = MenuItem::new("Şimdi yenile", true, None);
-        let pool_menu = Submenu::new("Tepside gösterilenler", true);
-        let interval_menu = Submenu::new("Yenileme aralığı", true);
+        let open = MenuItem::new(i18n::t("open"), true, None);
+        let refresh = MenuItem::new(i18n::t("refresh_now"), true, None);
+        let pool_menu = Submenu::new(i18n::t("tray"), true);
+        let interval_menu = Submenu::new(i18n::t("interval"), true);
+        let language_menu = Submenu::new(i18n::t("language"), true);
+        let languages: Vec<_> = [
+            ("otomatik", i18n::t("auto")),
+            ("tr", "Türkçe"),
+            ("en", "English"),
+        ]
+        .into_iter()
+        .map(|(key, label)| (key, CheckMenuItem::new(label, true, c.dil == key, None)))
+        .collect();
+        for (_, item) in &languages {
+            language_menu.append(item)?;
+        }
         let intervals: Vec<_> = [2, 5, 10, 15]
             .iter()
             .map(|&n| {
                 (
                     n,
-                    CheckMenuItem::new(format!("{n} dk"), true, n == c.aralik_dk, None),
+                    CheckMenuItem::new(
+                        i18n::duration(i64::from(n) * 60),
+                        true,
+                        n == c.aralik_dk,
+                        None,
+                    ),
                 )
             })
             .collect();
         for (_, i) in &intervals {
             interval_menu.append(i)?;
         }
-        let notices = CheckMenuItem::new("Uyarı bildirimleri", true, c.bildirimler, None);
-        let auto = CheckMenuItem::new("Windows açılınca başlat", true, c.windows_ile_baslat, None);
-        let settings = MenuItem::new("Ayar dosyasını aç", true, None);
-        let quit = MenuItem::new("Çıkış", true, None);
+        let notices = CheckMenuItem::new(i18n::t("notices"), true, c.bildirimler, None);
+        let auto = CheckMenuItem::new(i18n::t("autostart"), true, c.windows_ile_baslat, None);
+        let settings = MenuItem::new(i18n::t("settings"), true, None);
+        let quit = MenuItem::new(i18n::t("quit"), true, None);
         menu.append_items(&[
             &open,
             &refresh,
             &pool_menu,
             &interval_menu,
+            &language_menu,
             &notices,
             &auto,
             &PredefinedMenuItem::separator(),
@@ -101,6 +124,9 @@ impl Menus {
             open,
             refresh,
             pool_menu,
+            interval_menu,
+            language_menu,
+            languages,
             pools: BTreeMap::new(),
             intervals,
             notices,
@@ -113,6 +139,9 @@ impl Menus {
         }
         for key in &c.tepside {
             m.add_pool(key, c)?;
+        }
+        for custom in &c.ozel {
+            m.add_pool(&custom.ad, c)?;
         }
         Ok(m)
     }
@@ -130,11 +159,27 @@ impl Menus {
         Ok(())
     }
     fn sync(&self, c: &Config) {
+        self.open.set_text(i18n::t("open"));
+        self.refresh.set_text(i18n::t("refresh_now"));
+        self.pool_menu.set_text(i18n::t("tray"));
+        self.interval_menu.set_text(i18n::t("interval"));
+        self.language_menu.set_text(i18n::t("language"));
+        self.notices.set_text(i18n::t("notices"));
+        self.auto.set_text(i18n::t("autostart"));
+        self.settings.set_text(i18n::t("settings"));
+        self.quit.set_text(i18n::t("quit"));
+        for (key, item) in &self.languages {
+            item.set_checked(c.dil == *key);
+            if *key == "otomatik" {
+                item.set_text(i18n::t("auto"));
+            }
+        }
         for (k, item) in &self.pools {
             item.set_checked(c.tepside.contains(k));
         }
         for (n, item) in &self.intervals {
             item.set_checked(*n == c.aralik_dk);
+            item.set_text(i18n::duration(i64::from(*n) * 60));
         }
         self.notices.set_checked(c.bildirimler);
         self.auto.set_checked(c.windows_ile_baslat);
@@ -185,6 +230,7 @@ struct App {
     menus: Menus,
     icons: BTreeMap<String, TrayIcon>,
     snapshot: Snapshot,
+    sources: Vec<Source>,
     history: Vec<History>,
     notices: Notices,
     panel: Option<Panel>,
@@ -198,6 +244,75 @@ struct App {
     last_prune: chrono::NaiveDate,
     closed_on_tray: Option<Instant>,
 }
+struct Source {
+    provider: Option<Box<dyn providers::Provider>>,
+    pools: Vec<Pool>,
+    next: Instant,
+}
+impl Source {
+    fn new(provider: Box<dyn providers::Provider>) -> Self {
+        let pools = if provider.detect() {
+            vec![Pool {
+                key: provider.key().into(),
+                ..Default::default()
+            }]
+        } else {
+            Vec::new()
+        };
+        Self {
+            provider: Some(provider),
+            pools,
+            next: Instant::now(),
+        }
+    }
+    fn complete(
+        &mut self,
+        provider: Box<dyn providers::Provider>,
+        mut pools: Vec<Pool>,
+    ) -> Vec<Pool> {
+        if pools.len() == 1
+            && pools[0].key == provider.key()
+            && pools[0].windows.is_empty()
+            && !pools[0].warnings.is_empty()
+            && !self.pools.is_empty()
+            && self.pools.iter().all(|p| p.key != provider.key())
+        {
+            let warnings = pools[0].warnings.clone();
+            pools = self
+                .pools
+                .iter()
+                .map(|p| Pool {
+                    key: p.key.clone(),
+                    warnings: warnings.clone(),
+                    ..Default::default()
+                })
+                .collect();
+        }
+        for p in &mut pools {
+            if p.windows.is_empty()
+                && !p.warnings.is_empty()
+                && let Some(previous) = self.pools.iter().find(|old| old.key == p.key)
+            {
+                if p.plan.is_empty() {
+                    p.plan.clone_from(&previous.plan);
+                }
+                p.windows = previous
+                    .windows
+                    .iter()
+                    .map(|w| model::Window {
+                        name: w.name.clone(),
+                        length_minutes: w.length_minutes,
+                        unknown: true,
+                        ..Default::default()
+                    })
+                    .collect();
+            }
+        }
+        self.provider = Some(provider);
+        self.pools = pools.clone();
+        pools
+    }
+}
 impl App {
     fn redraw(&mut self) {
         if let Some(p) = &mut self.panel
@@ -209,10 +324,28 @@ impl App {
         }
     }
     fn sync_icons(&mut self) {
-        self.icons
-            .retain(|key, _| self.config.tepside.contains(key));
+        let mut keys: Vec<_> = self
+            .config
+            .tepside
+            .iter()
+            .filter(|key| self.snapshot.pools.iter().any(|p| &p.key == *key))
+            .cloned()
+            .collect();
+        if keys.is_empty() {
+            keys.push("kotam".into());
+        }
+        self.icons.retain(|key, _| keys.contains(key));
+        for (key, item) in &self.menus.pools {
+            let detected = self.snapshot.pools.iter().any(|p| &p.key == key);
+            item.set_enabled(detected);
+            item.set_text(if detected {
+                model::pool_name(key).to_owned()
+            } else {
+                format!("{} · {}", model::pool_name(key), i18n::t("absent"))
+            });
+        }
         let now = Utc::now();
-        for key in &self.config.tepside {
+        for key in &keys {
             let empty = Pool {
                 key: key.clone(),
                 ..Default::default()
@@ -233,7 +366,11 @@ impl App {
             let Ok(icon) = Icon::from_rgba(render::icon_rgba(&pix), size, size) else {
                 continue;
             };
-            let tip = model::tooltip(p, now, initial);
+            let tip = if key == "kotam" {
+                "Kotam".into()
+            } else {
+                i18n::tooltip(p, now, initial)
+            };
             if let Some(tray) = self.icons.get(key) {
                 let _ = tray.set_icon(Some(icon));
                 let _ = tray.set_tooltip(Some(tip));
@@ -263,70 +400,103 @@ impl App {
         }
     }
     fn refresh(&mut self) {
-        if self.busy {
-            return;
+        let now = Instant::now();
+        for (index, source) in self.sources.iter_mut().enumerate() {
+            if now < source.next {
+                continue;
+            }
+            let Some(mut provider) = source.provider.take() else {
+                continue;
+            };
+            if !provider.detect() {
+                source.pools.clear();
+                source.provider = Some(provider);
+                continue;
+            }
+            if source.pools.is_empty() {
+                source.pools.push(Pool {
+                    key: provider.key().into(),
+                    ..Default::default()
+                });
+            }
+            source.next = now + provider.interval();
+            let tx = self.tx.clone();
+            let thread = self.thread;
+            std::thread::spawn(move || {
+                let pools = provider.read(&providers::NativeIo, Utc::now());
+                send(&tx, thread, Event::Fetched(index, provider, pools));
+            });
         }
-        self.busy = true;
-        self.menus.refresh.set_enabled(false);
+        self.merge_sources();
+        self.busy = self.sources.iter().any(|s| s.provider.is_none());
+        self.menus.refresh.set_enabled(!self.busy);
+        self.sync_icons();
         self.redraw();
         self.schedule();
-        let c = self.config.clone();
-        let tx = self.tx.clone();
-        let thread = self.thread;
-        std::thread::spawn(move || send(&tx, thread, Event::Fetched(fetch::fetch(&c))));
     }
-    fn fetched(&mut self, result: Result<Snapshot>) {
-        self.busy = false;
-        self.attempted = true;
-        self.menus.refresh.set_enabled(true);
-        let now = Utc::now();
-        match result {
-            Ok(s) => {
-                for p in &s.pools {
-                    let _ = self.menus.add_pool(&p.key, &self.config);
-                    // Raw output, paths, warnings or other potentially sensitive data are excluded.
-                    if model::KNOWN.contains(&p.key.as_str()) {
-                        let values = p
-                            .windows
-                            .iter()
-                            .map(|w| {
-                                w.left(now)
-                                    .map_or_else(|| "?".into(), |v| format!("{v:.0}%"))
-                            })
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        self.store.log(&format!("{} {values}", p.key));
-                    }
-                }
-                match self.store.append(&s, now) {
-                    Ok(entries) => self.history.extend(entries),
-                    Err(_) => self.store.log("Geçmiş kaydedilemedi"),
-                }
-                self.history.retain(|h| h.time >= now - Duration::hours(24));
-                let messages = self.notices.update(&s, now, self.config.bildirimler);
-                if self.store.save_notices(&self.notices).is_ok() {
-                    self.pending_notices.extend(messages);
-                    if self.notice_timer == 0 {
-                        self.next_notice();
-                    }
+    fn merge_sources(&mut self) {
+        let mut pools: Vec<Pool> = Vec::new();
+        for source in &self.sources {
+            for pool in &source.pools {
+                if let Some(previous) = pools.iter_mut().find(|p| p.key == pool.key) {
+                    *previous = pool.clone();
                 } else {
-                    self.store.log("Bildirim durumu kaydedilemedi");
-                }
-                self.snapshot = s;
-            }
-            Err(_) => {
-                self.store.log("Veri çekme başarısız");
-                for p in &mut self.snapshot.pools {
-                    for w in &mut p.windows {
-                        w.unknown = true;
-                    }
-                    let warning = "Canlı veri alınamadı".to_string();
-                    if !p.warnings.contains(&warning) {
-                        p.warnings.push(warning);
-                    }
+                    pools.push(pool.clone());
                 }
             }
         }
+        for p in &pools {
+            let _ = self.menus.add_pool(&p.key, &self.config);
+        }
+        self.snapshot.pools = pools;
+    }
+    fn fetched(&mut self, index: usize, provider: Box<dyn providers::Provider>, pools: Vec<Pool>) {
+        let mut pools = self.sources[index].complete(provider, pools);
+        pools.retain(|p| {
+            !self.sources[index + 1..]
+                .iter()
+                .any(|source| source.pools.iter().any(|other| other.key == p.key))
+        });
+        self.busy = self.sources.iter().any(|s| s.provider.is_none());
+        self.attempted = true;
+        self.menus.refresh.set_enabled(!self.busy);
+        let now = Utc::now();
+        let s = Snapshot {
+            pools,
+            measured: Some(now),
+        };
+        for p in &s.pools {
+            let _ = self.menus.add_pool(&p.key, &self.config);
+            // Raw output, paths, warnings or other potentially sensitive data are excluded.
+            if model::KNOWN.contains(&p.key.as_str()) {
+                let values = p
+                    .windows
+                    .iter()
+                    .map(|w| {
+                        w.left(now)
+                            .map_or_else(|| "?".into(), |v| format!("{v:.0}%"))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                self.store.log(&format!("{} {values}", p.key));
+            }
+        }
+        match self.store.append(&s, now) {
+            Ok(entries) => self.history.extend(entries),
+            Err(_) => self.store.log("Geçmiş kaydedilemedi"),
+        }
+        self.history.retain(|h| h.time >= now - Duration::hours(24));
+        let messages = self.notices.update(&s, now, self.config.bildirimler);
+        if self.store.save_notices(&self.notices).is_ok() {
+            self.pending_notices.extend(messages);
+            if self.notice_timer == 0 {
+                self.next_notice();
+            }
+        } else {
+            self.store.log("Bildirim durumu kaydedilemedi");
+        }
+        self.merge_sources();
+        self.snapshot.measured = Some(now);
         self.sync_icons();
         self.redraw();
     }
@@ -446,17 +616,25 @@ impl App {
                 if !c.tepside.contains(key) {
                     c.tepside.push(key.clone());
                 }
-            } else if c.tepside.len() > 1 {
+            } else {
                 c.tepside.retain(|k| k != key);
             }
         } else if let Some((n, _)) = self.menus.intervals.iter().find(|(_, i)| id == *i.id()) {
             c.aralik_dk = *n;
+        } else if let Some((language, _)) = self.menus.languages.iter().find(|(_, i)| id == *i.id())
+        {
+            c.dil = (*language).into();
         } else {
             return true;
         }
         if self.store.save_config(&c).is_ok() {
             let change = c.aralik_dk != self.config.aralik_dk;
+            let language_change = c.dil != self.config.dil;
             self.config = c;
+            if language_change {
+                i18n::install(&self.config.dil);
+                self.pending_notices.clear();
+            }
             if change {
                 self.schedule();
             }
@@ -471,6 +649,7 @@ impl App {
             self.next_notice();
         }
         self.sync_icons();
+        self.redraw();
         true
     }
     fn minute(&mut self) {
@@ -498,6 +677,7 @@ fn run() -> Result<()> {
         }
     };
     config.windows_ile_baslat = sys::autostart_enabled();
+    i18n::install(&config.dil);
     let now = Utc::now();
     if store.prune(now).is_err() {
         store.log("Geçmiş budanamadı");
@@ -507,6 +687,10 @@ fn run() -> Result<()> {
     let fonts = Fonts::load()?;
     panel::register()?;
     let menus = Menus::new(&config)?;
+    let sources = providers::sources(&config)
+        .into_iter()
+        .map(Source::new)
+        .collect();
     let mut msg = MSG::default();
     unsafe {
         let _ = PeekMessageW(&mut msg, None, WM_APP, WM_APP, PM_NOREMOVE);
@@ -542,7 +726,8 @@ fn run() -> Result<()> {
         fonts,
         menus,
         icons: BTreeMap::new(),
-        snapshot: model::empty(None),
+        snapshot: Snapshot::default(),
+        sources,
         history,
         notices,
         panel: None,
@@ -556,7 +741,6 @@ fn run() -> Result<()> {
         last_prune: now.date_naive(),
         closed_on_tray: None,
     };
-    app.sync_icons();
     app.refresh();
     let minute = unsafe { SetTimer(None, 0, 60_000, None) };
     'messages: loop {
@@ -574,7 +758,9 @@ fn run() -> Result<()> {
                             }
                         }
                         Event::Tray(p) => app.toggle(p, false),
-                        Event::Fetched(s) => app.fetched(s),
+                        Event::Fetched(index, provider, pools) => {
+                            app.fetched(index, provider, pools)
+                        }
                     }
                 }
             }
@@ -609,9 +795,10 @@ fn debug(args: &[std::ffi::OsString]) -> Result<bool> {
         return Ok(false);
     }
     anyhow::ensure!(
-        args.len() == 4 && args[2] == "--ornek",
+        (args.len() == 4 || (args.len() == 6 && args[4] == "--dil")) && args[2] == "--ornek",
         "Kullanım: --panel-png <yol> --ornek <json> veya --simge-png <klasör> --ornek <json>"
     );
+    i18n::install(args.get(5).and_then(|s| s.to_str()).unwrap_or("tr"));
     let mut value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&args[3])?)?;
     let now = value
         .as_object_mut()
@@ -624,7 +811,8 @@ fn debug(args: &[std::ffi::OsString]) -> Result<bool> {
         .map(serde_json::from_value)
         .transpose()?
         .unwrap_or_default();
-    let snapshot = model::parse(&value.to_string(), now)?;
+    let mut snapshot = model::parse(&value.to_string(), now)?;
+    snapshot.pools.retain(|p| value[&p.key].is_object());
     let path = PathBuf::from(&args[1]);
     let mut fonts = Fonts::load()?;
     if mode == "--panel-png" {
@@ -636,6 +824,14 @@ fn debug(args: &[std::ffi::OsString]) -> Result<bool> {
         )
         .image
         .save_png(&path)?;
+    } else if path
+        .extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case("png"))
+    {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        render::icon_sheet(&mut fonts, &snapshot, now).save_png(path)?;
     } else {
         std::fs::create_dir_all(&path)?;
         for (index, p) in snapshot.pools.iter().enumerate() {

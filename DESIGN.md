@@ -90,7 +90,7 @@ components:
 ## Overview
 
 - **Karakter:** sakin, ölçülü, gösterge paneli gibi kesin.
-- **Dünya:** Alperen'in masaüstü; gün boyu Claude, Codex, Gemini, Copilot ve Meshy ile çalışırken "ne kadar kaldı, ne zaman yenilenir" sorusuna bir bakışta yanıt.
+- **Dünya:** Yapay zeka araçlarıyla çalışan birinin masaüstü; gün boyu Claude, Codex, Gemini, Copilot ve Meshy ile çalışırken "ne kadar kaldı, ne zaman yenilenir" sorusuna bir bakışta yanıt.
 - **Anlar:** (1) Görev çubuğuna bakınca rakamı görmek. (2) Simgeye tıklayıp tek ekranda bütün pencereleri, sıfırlanma saatlerini ve gidişatı görmek.
 - **İmza detayı:** Her limit çubuğunun üstünde ince dikey **zaman işareti**: pencerenin ne kadarının geçtiğini gösterir. Dolu kısım işareti geçtiyse "bu hızla sıfırlanmadan biter" demektir; işaret, rakamdan önce gidişatı anlatır.
 

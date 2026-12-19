@@ -12,22 +12,32 @@ use std::{
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    pub python: String,
-    pub limit_py: PathBuf,
+    pub dil: String,
+    pub copilot_gh_kullanici: Option<String>,
+    pub codex_hesap: Option<String>,
+    pub meshy_aylik_kredi: Option<f64>,
+    pub ozel: Vec<CustomConfig>,
     pub aralik_dk: u32,
     pub tepside: Vec<String>,
     pub bildirimler: bool,
     pub windows_ile_baslat: bool,
 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CustomConfig {
+    pub ad: String,
+    pub komut: Vec<String>,
+    pub aralik_dk: u32,
+}
 impl Default for Config {
     fn default() -> Self {
         Self {
-            python: "python".into(),
-            limit_py: dirs::home_dir()
-                .unwrap_or_default()
-                .join(".claude/skills/maestro/scripts/limit.py"),
+            dil: "otomatik".into(),
+            copilot_gh_kullanici: None,
+            codex_hesap: None,
+            meshy_aylik_kredi: None,
+            ozel: Vec::new(),
             aralik_dk: 5,
-            tepside: model::KNOWN[..3].iter().map(|s| (*s).into()).collect(),
+            tepside: model::KNOWN.iter().map(|s| (*s).into()).collect(),
             bildirimler: true,
             windows_ile_baslat: false,
         }
@@ -59,9 +69,6 @@ impl Storage {
         }
         c.tepside.sort();
         c.tepside.dedup();
-        if c.tepside.is_empty() {
-            c.tepside = Config::default().tepside;
-        }
         if !path.exists() {
             self.save_config(&c)?;
         }
@@ -119,7 +126,11 @@ impl Storage {
             .iter()
             .flat_map(|p| {
                 p.windows.iter().map(move |w| History {
-                    time: now,
+                    time: if w.left(now).is_some() {
+                        p.observed.unwrap_or(now)
+                    } else {
+                        now
+                    },
                     pool: p.key.clone(),
                     window: w.name.clone(),
                     used: w.used,
@@ -223,20 +234,20 @@ impl Notices {
                 let usage_dropped = state.used.is_some_and(|old| old - used >= 5.0);
                 if reset_advanced && (usage_dropped || state.reset.is_some_and(|t| t <= now)) {
                     if usage_dropped && enabled {
-                        messages.push(format!("{label} limit yenilendi"));
+                        messages.push(crate::i18n::notice(&label, None));
                     }
                     state.below10 = false;
                     state.below20 = false;
                 }
                 if left < 20.0 && !state.below20 {
                     if enabled {
-                        messages.push(format!("{label} limiti %20'nin altında"));
+                        messages.push(crate::i18n::notice(&label, Some(20)));
                     }
                     state.below20 = true;
                 }
                 if left < 10.0 && !state.below10 {
                     if enabled {
-                        messages.push(format!("{label} limiti %10'un altında"));
+                        messages.push(crate::i18n::notice(&label, Some(10)));
                     }
                     state.below10 = true;
                 }
@@ -252,6 +263,22 @@ impl Notices {
 mod tests {
     use super::*;
     use crate::model::{Pool, Window};
+    #[test]
+    fn public_config_roundtrip_and_old_keys() {
+        let default = Config::default();
+        let text = toml::to_string_pretty(&default).unwrap();
+        assert!(!text.contains("limit_py"));
+        assert!(!text.contains("python"));
+        let restored: Config = toml::from_str(&text).unwrap();
+        assert!(restored.ozel.is_empty());
+        assert!(restored.meshy_aylik_kredi.is_none());
+        let previous: Config = toml::from_str(
+            "python = \"python\"\nlimit_py = \"D:/tools/limit.py\"\naralik_dk = 10\n",
+        )
+        .unwrap();
+        assert_eq!(previous.aralik_dk, 10);
+        assert!(previous.ozel.is_empty());
+    }
     #[test]
     fn notifications_and_reset() {
         let now = chrono::Utc::now();

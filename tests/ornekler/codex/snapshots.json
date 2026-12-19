@@ -1,0 +1,1 @@
+{"snapshots":{"example":{"plan":"plus","updatedAt":"2026-12-19T19:58:00Z","primaryWindow":{"usedPercent":12,"resetAt":"2026-12-19T23:00:00Z","limitWindowSeconds":18000},"secondaryWindow":{"usedPercent":23,"resetAt":"2026-12-24T01:00:00Z","limitWindowSeconds":604800}}}}

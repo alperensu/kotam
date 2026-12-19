@@ -1,0 +1,27 @@
+name: Release
+on:
+  push:
+    tags:
+      - 'v*'
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - run: rustup update stable
+      - run: rustup default stable
+      - run: cargo build --locked --release
+      - name: Prepare assets
+        shell: pwsh
+        run: |
+          Copy-Item target/release/kotam.exe kotam.exe
+          $hash = (Get-FileHash -Algorithm SHA256 kotam.exe).Hash.ToLowerInvariant()
+          "$hash  kotam.exe" | Set-Content -Encoding ascii kotam.exe.sha256
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: gh release create "$env:RELEASE_TAG" kotam.exe kotam.exe.sha256 --verify-tag --generate-notes
