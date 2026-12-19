@@ -59,8 +59,8 @@ pub fn dequeued(code: usize) {
     }
 }
 fn post(code: usize, value: isize) {
-    if claim(&QUEUED, code) {
-        crate::window_event(crate::Event::Shell(code, value));
+    if claim(&QUEUED, code) && !crate::window_event(crate::Event::Shell(code, value)) {
+        dequeued(code);
     }
 }
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {

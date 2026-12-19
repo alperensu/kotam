@@ -66,12 +66,9 @@ impl Events {
 thread_local! {
     static WINDOW_EVENTS: std::cell::OnceCell<Events> = const { std::cell::OnceCell::new() };
 }
-fn window_event(event: Event) {
-    WINDOW_EVENTS.with(|sink| {
-        if let Some(sink) = sink.get() {
-            sink.send(event);
-        }
-    });
+/// False when the event could not be queued (no sink yet, or the channel is closed).
+fn window_event(event: Event) -> bool {
+    WINDOW_EVENTS.with(|sink| sink.get().is_some_and(|sink| sink.send(event)))
 }
 struct Menus {
     menu: Menu,
@@ -1263,8 +1260,8 @@ impl App {
                     p.finish_open();
                     let anchor = (p.hwnd, p.menu_anchor());
                     p.begin_menu();
-                    let selected = self.show_menu(Some(anchor));
-                    match self.panel.as_mut().map(|p| p.end_menu(selected)) {
+                    let _ = self.show_menu(Some(anchor));
+                    match self.panel.as_mut().map(|p| p.end_menu()) {
                         Some(panel::MenuEnd::Lost) => {
                             self.close_panel("odak kaybı", true);
                             return;
