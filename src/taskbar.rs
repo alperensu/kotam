@@ -53,7 +53,7 @@ impl State {
 
 fn left_limit(right: Option<i32>, screen_middle: i32, scale: f32) -> i32 {
     right.map_or(screen_middle + (160.0 * scale).round() as i32, |right| {
-        right + 12
+        right + (12.0 * scale).round() as i32
     })
 }
 
@@ -129,11 +129,20 @@ fn button_right(
 }
 
 pub fn start(events: Events) {
+    let mut previous = crate::theme::current();
     thread::spawn(move || unsafe {
         let initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
         let automation = initialized.then(|| automation().ok()).flatten();
         loop {
-            let light = crate::widget::light_theme();
+            crate::theme::refresh();
+            let appearance = crate::theme::current();
+            if appearance != previous {
+                previous = appearance;
+                if !events.send(Event::Shell(crate::widget::THEME, 0)) {
+                    break;
+                }
+            }
+            let light = appearance.taskbar.light;
             let parent = FindWindowW(w!("Shell_TrayWnd"), None).unwrap_or_default();
             let mut bar = RECT::default();
             let right = if !parent.is_invalid()
@@ -170,7 +179,7 @@ mod tests {
     #[test]
     fn measured_edge_replaces_center_fallback() {
         assert_eq!(left_limit(None, 960, 1.5), 1200);
-        assert_eq!(left_limit(Some(420), 960, 1.5), 432);
+        assert_eq!(left_limit(Some(420), 960, 1.5), 438);
         assert_eq!(left_limit(Some(1510), 960, 1.0), 1522);
     }
 

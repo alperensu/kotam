@@ -306,13 +306,33 @@ fn icons_lost(since: &mut Option<Instant>, visible: bool, now: Instant) -> bool 
         now.duration_since(*since.get_or_insert(now)) >= ICON_GRACE
     }
 }
-fn debounced(last: &mut Option<Instant>, now: Instant) -> bool {
-    if last.is_some_and(|t| now.duration_since(t).as_secs() < 1) {
-        return true;
-    }
-    *last = Some(now);
-    false
+/// Run the first event immediately, then coalesce any suppressed events
+/// into one dispatch at the end of the one-second window.
+#[derive(Default)]
+struct Debounce {
+    last: Option<Instant>,
+    pending: bool,
 }
+impl Debounce {
+    fn request(&mut self, now: Instant) -> bool {
+        self.pending = true;
+        self.take_due(now)
+    }
+    fn take_due(&mut self, now: Instant) -> bool {
+        if self.pending
+            && self
+                .last
+                .is_none_or(|t| now.duration_since(t).as_secs() >= 1)
+        {
+            self.last = Some(now);
+            self.pending = false;
+            true
+        } else {
+            false
+        }
+    }
+}
+const SHELL_CHANGES: [usize; 3] = [widget::RESTART, widget::CHANGED, widget::THEME];
 fn record_widget_failure(failures: &mut VecDeque<Instant>, now: Instant) -> bool {
     failures.retain(|t| now.duration_since(*t).as_secs() <= 30);
     failures.push_back(now);
@@ -334,8 +354,8 @@ struct App {
     fallback: bool,
     fallback_notified: bool,
     widget_failures: VecDeque<Instant>,
-    restart_at: Option<Instant>,
-    changed_at: Option<Instant>,
+    shell_debounce: [Debounce; 3],
+    debounce_timer: usize,
     widget_hidden: bool,
     no_icon_since: Option<Instant>,
     failed: bool,
@@ -515,20 +535,17 @@ impl App {
         }
         self.animation_timer();
     }
-    fn shell_event(&mut self, event: usize, value: isize) {
+    fn apply_shell_change(&mut self, event: usize) {
         match event {
-            widget::RESTART if !debounced(&mut self.restart_at, Instant::now()) => {
+            widget::RESTART => {
                 self.shell.clear_edge();
                 self.widget = None;
                 self.icons.clear();
                 self.no_guid.clear();
                 self.sync_icons();
             }
-            widget::CHANGED if !debounced(&mut self.changed_at, Instant::now()) => {
-                self.sync_icons()
-            }
-            widget::THEME => {
-                theme::refresh();
+            widget::CHANGED => self.sync_icons(),
+            widget::THEME if theme::refresh() => {
                 theme::menu_theme();
                 if let Some(p) = &mut self.panel {
                     p.update_theme();
@@ -536,6 +553,34 @@ impl App {
                 self.sync_icons();
                 self.redraw();
             }
+            _ => {}
+        }
+    }
+    fn flush_shell_changes(&mut self) {
+        let now = Instant::now();
+        for (index, code) in SHELL_CHANGES.into_iter().enumerate() {
+            if self.shell_debounce[index].take_due(now) {
+                self.apply_shell_change(code);
+            }
+        }
+        let pending = self.shell_debounce.iter().any(|d| d.pending);
+        unsafe {
+            if pending && self.debounce_timer == 0 {
+                self.debounce_timer = SetTimer(None, 0, 100, None);
+            } else if !pending && self.debounce_timer != 0 {
+                let _ = KillTimer(None, self.debounce_timer);
+                self.debounce_timer = 0;
+            }
+        }
+    }
+    fn shell_event(&mut self, event: usize, value: isize) {
+        if let Some(index) = SHELL_CHANGES.iter().position(|&code| code == event) {
+            if self.shell_debounce[index].request(Instant::now()) {
+                self.apply_shell_change(event);
+            }
+            return;
+        }
+        match event {
             widget::LEFT => {
                 if let Some(w) = &mut self.widget {
                     let _ = w.hover(&mut self.fonts, None);
@@ -556,6 +601,7 @@ impl App {
                     let _ = w.hover(&mut self.fonts, None);
                 }
                 self.show_menu(None);
+                self.close_panel("gösterge sağ tıklandı", false);
             }
             widget::MOVE | widget::LEAVE => {
                 if let Some(w) = &mut self.widget {
@@ -569,11 +615,10 @@ impl App {
             _ => {}
         }
     }
-    fn show_menu(&self, anchor: Option<POINT>) {
+    fn show_menu(&self, anchor: Option<(HWND, POINT)>) {
         unsafe {
-            let hwnd = self.observer.0;
-            let _ = SetForegroundWindow(hwnd);
-            if let Some(point) = anchor {
+            let hwnd = anchor.map_or(self.observer.0, |(owner, _)| owner);
+            if let Some((_, point)) = anchor {
                 // Use the same native menu and muda command handler, with bottom
                 // alignment so it opens directly above the settings button.
                 self.menus
@@ -601,6 +646,7 @@ impl App {
                     .menu
                     .detach_menu_subclass_from_hwnd(hwnd.0 as isize);
             } else {
+                let _ = SetForegroundWindow(hwnd);
                 self.menus
                     .menu
                     .show_context_menu_for_hwnd(hwnd.0 as isize, None);
@@ -699,7 +745,10 @@ impl App {
                 .get(key)
                 .is_none_or(|t| t.elapsed() >= GUID_RETRY);
             if let Some(tray) = self.icons.get_mut(key) {
-                if tray.update(size, &rgba, logo, &tip).is_ok() {
+                if tray
+                    .update(size, &rgba, logo, &tip, point.is_some())
+                    .is_ok()
+                {
                     if !self.no_guid.contains_key(key) || !retry_guid {
                         continue;
                     }
@@ -733,11 +782,10 @@ impl App {
                     }
                 }
             }
-            if self
-                .icons
-                .get_mut(key)
-                .is_some_and(|tray| tray.update(size, &rgba, logo, &tip).is_ok())
-            {
+            if self.icons.get_mut(key).is_some_and(|tray| {
+                tray.update(size, &rgba, logo, &tip, point.is_some())
+                    .is_ok()
+            }) {
                 continue;
             }
             self.icons.remove(key);
@@ -1063,8 +1111,11 @@ impl App {
             if force && p.closing() {
                 self.panel = None;
             } else {
-                if !force && p.close() {
-                    self.panel = None;
+                if !force && !p.closing() {
+                    self.io.log("Panel kapandı: gösterge tekrar tıklandı");
+                    if p.close() {
+                        self.panel = None;
+                    }
                 }
                 return;
             }
@@ -1092,8 +1143,15 @@ impl App {
                 if p.redraw(&mut self.fonts, &self.snapshot, &self.history, self.busy)
                     .is_ok()
                 {
-                    p.show();
-                    self.panel = Some(p);
+                    match p.show() {
+                        Ok(foreground) => {
+                            if !foreground {
+                                self.io.log("Panel ön planı alamadı; dış tıklama izleniyor");
+                            }
+                            self.panel = Some(p);
+                        }
+                        Err(_) => self.io.log("Panel açılamadı: odak zamanlayıcısı"),
+                    }
                 } else {
                     self.io.log("Panel çizilemedi");
                 }
@@ -1104,19 +1162,23 @@ impl App {
     fn panel_event(&mut self, code: usize, value: isize) {
         let Some(p) = &mut self.panel else { return };
         match code {
-            panel::CLOSE if p.hwnd.0 as isize == value && !p.closing() => {
-                let pt = cursor();
-                if self
-                    .icons
-                    .values()
-                    .filter_map(native_tray::Tray::rect)
-                    .chain(self.widget.as_ref().and_then(widget::Widget::bounds))
-                    .any(|r| pt.x >= r.left && pt.x <= r.right && pt.y >= r.top && pt.y <= r.bottom)
-                {
-                    self.closed_on_tray = Some(Instant::now());
+            panel::CLOSE | panel::FOCUS_LOST | panel::ESCAPE
+                if p.hwnd.0 as isize == value && !p.closing() =>
+            {
+                if code != panel::FOCUS_LOST || unsafe { GetForegroundWindow() } != p.hwnd {
+                    self.close_panel(
+                        match code {
+                            panel::FOCUS_LOST => "odak kaybı",
+                            panel::ESCAPE => "Esc",
+                            _ => "pencere kapatma",
+                        },
+                        code == panel::FOCUS_LOST,
+                    );
                 }
-                if p.close() {
-                    self.panel = None;
+            }
+            panel::POLL if p.hwnd.0 as isize == value => {
+                if p.poll_outside_click() {
+                    self.close_panel("dış tıklama", true);
                 }
             }
             panel::REFRESH if !p.closing() => match p.button_hit(value, self.busy) {
@@ -1124,8 +1186,16 @@ impl App {
                 Some(render::Button::Settings) => {
                     p.set_hover(None, self.busy);
                     p.finish_open();
-                    let anchor = p.menu_anchor();
+                    let anchor = (p.hwnd, p.menu_anchor());
+                    p.begin_menu();
                     self.show_menu(Some(anchor));
+                    if let Some(p) = &mut self.panel
+                        && !p.end_menu()
+                    {
+                        self.io
+                            .log("Panel menü sonrası ön planı alamadı; dış tıklama izleniyor");
+                    }
+                    self.redraw();
                 }
                 None => {}
             },
@@ -1142,6 +1212,29 @@ impl App {
                 self.panel = None;
             }
             _ => {}
+        }
+    }
+    fn close_panel(&mut self, reason: &str, check_tray: bool) {
+        let Some(p) = &mut self.panel else { return };
+        if p.closing() {
+            return;
+        }
+        if check_tray {
+            let pt = cursor();
+            if self
+                .widget
+                .as_ref()
+                .and_then(widget::Widget::bounds)
+                .into_iter()
+                .chain(self.icons.values().filter_map(native_tray::Tray::rect))
+                .any(|r| pt.x >= r.left && pt.x <= r.right && pt.y >= r.top && pt.y <= r.bottom)
+            {
+                self.closed_on_tray = Some(Instant::now());
+            }
+        }
+        self.io.log(&format!("Panel kapandı: {reason}"));
+        if p.close() {
+            self.panel = None;
         }
     }
     fn menu(&mut self, id: MenuId) -> bool {
@@ -1266,8 +1359,8 @@ fn run() -> Result<()> {
         fallback: false,
         fallback_notified: false,
         widget_failures: VecDeque::new(),
-        restart_at: None,
-        changed_at: None,
+        shell_debounce: Default::default(),
+        debounce_timer: 0,
         widget_hidden: false,
         no_icon_since: None,
         failed: false,
@@ -1325,8 +1418,10 @@ fn run() -> Result<()> {
                 }
             }
         }
+        app.flush_shell_changes();
         match msg.message {
-            WAKE if msg.hwnd.is_invalid() => {}
+            WAKE if msg.hwnd == app.observer.0 => {}
+            WM_TIMER if msg.hwnd.is_invalid() && msg.wParam.0 == app.debounce_timer => {}
             WM_TIMER if msg.hwnd.is_invalid() && msg.wParam.0 == heartbeat => app.expire_fetches(),
             WM_TIMER if msg.hwnd.is_invalid() && msg.wParam.0 == position_timer => {
                 let fallback = app.fallback;
@@ -1357,6 +1452,9 @@ fn run() -> Result<()> {
         let _ = KillTimer(None, heartbeat);
         let _ = KillTimer(None, minute);
         let _ = KillTimer(None, position_timer);
+        if app.debounce_timer != 0 {
+            let _ = KillTimer(None, app.debounce_timer);
+        }
         if app.widget_timer != 0 {
             let _ = KillTimer(None, app.widget_timer);
         }
@@ -1437,7 +1535,7 @@ fn live_png(args: &[std::ffi::OsString]) -> Result<()> {
         0.0,
         false,
         render::PanelStyle::preview(theme::current().apps),
-    )
+    )?
     .image
     .save_png(&path)?;
     for key in tray_keys(&config, &snapshot) {
@@ -1510,7 +1608,7 @@ fn debug(args: &[std::ffi::OsString]) -> Result<bool> {
             0.0,
             false,
             render::PanelStyle::preview(theme),
-        )
+        )?
         .image
         .save_png(&path)?;
     } else if path
@@ -1553,10 +1651,17 @@ mod tests {
     fn shell_events_are_debounced_and_widget_failures_need_three_attempts() {
         use std::time::Duration;
         let now = Instant::now();
-        let mut last = None;
-        assert!(!debounced(&mut last, now));
-        assert!(debounced(&mut last, now + Duration::from_millis(999)));
-        assert!(!debounced(&mut last, now + Duration::from_secs(1)));
+        let mut debounce = Debounce::default();
+        assert!(debounce.request(now));
+        assert!(!debounce.request(now + Duration::from_millis(400)));
+        assert!(!debounce.request(now + Duration::from_millis(999)));
+        assert!(!debounce.take_due(now + Duration::from_millis(999)));
+        assert!(debounce.take_due(now + Duration::from_secs(1)));
+        assert!(!debounce.take_due(now + Duration::from_secs(2)));
+        assert!(debounce.request(now + Duration::from_secs(2)));
+        assert!(!debounce.request(now + Duration::from_millis(2100)));
+        assert!(debounce.request(now + Duration::from_secs(3)));
+        assert!(!debounce.take_due(now + Duration::from_secs(4)));
         let mut failures = VecDeque::new();
         assert!(!record_widget_failure(&mut failures, now));
         assert!(!record_widget_failure(

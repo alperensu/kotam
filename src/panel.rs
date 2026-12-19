@@ -6,20 +6,24 @@ use crate::{
     tooltip::Tooltip,
 };
 use anyhow::{Result, anyhow};
-use std::{mem::size_of, time::Instant};
+use std::{
+    cell::Cell,
+    mem::size_of,
+    time::{Duration, Instant},
+};
 use tiny_skia::Pixmap;
 use windows::{
     Win32::{
         Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
         Graphics::{Dwm::*, Gdi::*},
-        System::{
-            LibraryLoader::GetModuleHandleW,
-            Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
-        },
+        System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
         UI::{
             Controls::MARGINS,
             HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
-            Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE},
+            Input::KeyboardAndMouse::{
+                GetAsyncKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
+                VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
+            },
             WindowsAndMessaging::*,
         },
     },
@@ -31,8 +35,38 @@ pub const SCROLL: usize = 3;
 pub const HOVER: usize = 4;
 pub const UNHOVER: usize = 5;
 pub const FADE: usize = 6;
+pub const FOCUS_LOST: usize = 7;
+pub const ESCAPE: usize = 8;
+pub const POLL: usize = 9;
 const FADE_TIMER: usize = 1;
+const POLL_TIMER: usize = 2;
+const OPEN_GRACE: Duration = Duration::from_millis(300);
 const CLASS: windows::core::PCWSTR = w!("KotamPanel");
+#[derive(Clone, Copy)]
+struct WindowState {
+    hwnd: HWND,
+    paint: Option<PaintTarget>,
+    opened_at: Option<Instant>,
+    menu_open: bool,
+    retry_foreground: bool,
+}
+thread_local! {
+    static WINDOW_STATE: Cell<Option<WindowState>> = const { Cell::new(None) };
+}
+fn window_state(hwnd: HWND) -> Option<WindowState> {
+    WINDOW_STATE.get().filter(|state| state.hwnd == hwnd)
+}
+fn change_window_state(hwnd: HWND, change: impl FnOnce(&mut WindowState)) {
+    if let Some(mut state) = window_state(hwnd) {
+        change(&mut state);
+        WINDOW_STATE.set(Some(state));
+    }
+}
+
+fn close_on_deactivate(elapsed: Duration, own_window: bool, menu_open: bool) -> bool {
+    elapsed >= OPEN_GRACE && !own_window && !menu_open
+}
+
 fn post(code: usize, value: isize) {
     crate::window_event(crate::Event::Panel(code, value));
 }
@@ -42,8 +76,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             unsafe {
                 let mut ps = PAINTSTRUCT::default();
                 let dc = BeginPaint(hwnd, &mut ps);
-                let target = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const PaintTarget;
-                if let Some(target) = target.as_ref() {
+                if let Some(target) = window_state(hwnd).and_then(|state| state.paint) {
                     let _ = BitBlt(
                         dc,
                         0,
@@ -61,8 +94,20 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
-        WM_ACTIVATE if wp.0 & 0xffff == 0 => {
-            post(CLOSE, hwnd.0 as isize);
+        WM_ACTIVATE if wp.0 & 0xffff == WA_INACTIVE as usize => {
+            let next = HWND(lp.0 as *mut _);
+            let own_window = !next.is_invalid()
+                && unsafe { GetWindowThreadProcessId(next, None) == GetCurrentThreadId() };
+            if let Some(state) = window_state(hwnd)
+                && let Some(opened_at) = state.opened_at
+            {
+                let elapsed = opened_at.elapsed();
+                if close_on_deactivate(elapsed, own_window, state.menu_open) {
+                    post(FOCUS_LOST, hwnd.0 as isize);
+                } else if elapsed < OPEN_GRACE && !state.menu_open {
+                    change_window_state(hwnd, |state| state.retry_foreground = true);
+                }
+            }
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -70,7 +115,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             LRESULT(0)
         }
         WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize => {
-            post(CLOSE, hwnd.0 as isize);
+            post(ESCAPE, hwnd.0 as isize);
             LRESULT(0)
         }
         WM_LBUTTONUP => {
@@ -102,6 +147,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             post(FADE, hwnd.0 as isize);
             LRESULT(0)
         }
+        WM_TIMER if wp.0 == POLL_TIMER => {
+            if window_state(hwnd).is_some_and(|state| !state.menu_open) {
+                post(POLL, hwnd.0 as isize);
+            }
+            LRESULT(0)
+        }
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
 }
@@ -128,7 +179,9 @@ pub(crate) struct Surface {
     bits: *mut u8,
     w: u32,
     h: u32,
+    len: usize,
 }
+#[derive(Clone, Copy)]
 struct PaintTarget {
     dc: HDC,
     width: u32,
@@ -136,6 +189,15 @@ struct PaintTarget {
 }
 impl Surface {
     pub(crate) fn new(w: u32, h: u32) -> Result<Self> {
+        anyhow::ensure!(
+            w > 0 && h > 0 && w <= i32::MAX as u32 && h <= i32::MAX as u32,
+            "Geçersiz yüzey boyutu"
+        );
+        let len = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .filter(|&len| len <= isize::MAX as usize && len <= u32::MAX as usize)
+            .ok_or_else(|| anyhow!("Yüzey boyutu taştı"))?;
         unsafe {
             let dc = CreateCompatibleDC(None);
             if dc.is_invalid() {
@@ -161,7 +223,17 @@ impl Surface {
                     return Err(e.into());
                 }
             };
+            if bits.is_null() || bmp.is_invalid() {
+                let _ = DeleteObject(bmp.into());
+                let _ = DeleteDC(dc);
+                return Err(anyhow!("Panel bitmap oluşturulamadı"));
+            }
             let old = SelectObject(dc, bmp.into());
+            if old.is_invalid() {
+                let _ = DeleteObject(bmp.into());
+                let _ = DeleteDC(dc);
+                return Err(anyhow!("Panel bitmap seçilemedi"));
+            }
             Ok(Self {
                 dc,
                 bmp,
@@ -169,6 +241,7 @@ impl Surface {
                 bits: bits.cast(),
                 w,
                 h,
+                len,
             })
         }
     }
@@ -181,8 +254,7 @@ impl Surface {
             let _ = GdiFlush();
         }
 
-        let dst =
-            unsafe { std::slice::from_raw_parts_mut(self.bits, (self.w * self.h * 4) as usize) };
+        let dst = unsafe { std::slice::from_raw_parts_mut(self.bits, self.len) };
         for (d, s) in dst
             .as_chunks_mut::<4>()
             .0
@@ -267,7 +339,6 @@ fn easing(t: f32) -> f32 {
 fn configure_backdrop(hwnd: HWND) -> bool {
     let appearance = theme::current();
     let dark = i32::from(!appearance.apps.light);
-    let mut power = SYSTEM_POWER_STATUS::default();
     unsafe {
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -289,9 +360,8 @@ fn configure_backdrop(hwnd: HWND) -> bool {
             std::ptr::from_ref(&policy).cast(),
             size_of_val(&policy) as u32,
         );
-        let saver = GetSystemPowerStatus(&mut power).is_ok() && power.SystemStatusFlag != 0;
         let enabled = appearance.transparency
-            && !saver
+            && !appearance.battery_saver
             && DwmIsCompositionEnabled().is_ok_and(|value| value.as_bool());
         if enabled {
             let backdrop = DWMSBT_TRANSIENTWINDOW;
@@ -332,9 +402,6 @@ pub struct Panel {
     monitor: RECT,
     scale: f32,
     surface: Option<Surface>,
-    // The window callback borrows only immutable GDI metadata. Its address
-    // remains valid even when the pixel buffer is updated by the event loop.
-    paint_target: Option<Box<PaintTarget>>,
     image: Option<Pixmap>,
     pos: POINT,
     pub scroll: f32,
@@ -345,6 +412,7 @@ pub struct Panel {
     tip: Option<Tooltip>,
     acrylic: bool,
     motion: Motion,
+    buttons: u8,
 }
 impl Panel {
     pub fn open(anchor: POINT) -> Result<Self> {
@@ -374,15 +442,21 @@ impl Panel {
                 Some(instance.into()),
                 None,
             )?;
+            WINDOW_STATE.set(Some(WindowState {
+                hwnd,
+                paint: None,
+                opened_at: None,
+                menu_open: false,
+                retry_foreground: false,
+            }));
             let acrylic = configure_backdrop(hwnd);
             Ok(Self {
                 hwnd,
                 anchor,
                 work: info.rcWork,
                 monitor: info.rcMonitor,
-                scale: dx as f32 / 96.0,
+                scale: dx.max(96) as f32 / 96.0,
                 surface: None,
-                paint_target: None,
                 image: None,
                 pos: POINT::default(),
                 scroll: 0.0,
@@ -393,6 +467,7 @@ impl Panel {
                 tip: None,
                 acrylic,
                 motion: Motion::Hidden,
+                buttons: 0,
             })
         }
     }
@@ -495,7 +570,7 @@ impl Panel {
                 hover: self.hover,
                 scroll_hover: self.scroll_hover,
             },
-        );
+        )?;
         self.max_scroll = frame.max_scroll;
         self.scroll = self.scroll.min(self.max_scroll);
         self.footer = frame.footer;
@@ -503,36 +578,91 @@ impl Panel {
         self.pos = self.position(w as i32, h as i32);
         if self.surface.as_ref().is_none_or(|s| s.w != w || s.h != h) {
             let surface = Surface::new(w, h)?;
-            let target = Box::new(PaintTarget {
+            let target = PaintTarget {
                 dc: surface.dc,
                 width: w,
                 height: h,
-            });
-            unsafe {
-                SetWindowLongPtrW(
-                    self.hwnd,
-                    GWLP_USERDATA,
-                    &*target as *const PaintTarget as isize,
-                );
-            }
-            self.paint_target = Some(target);
+            };
+            change_window_state(self.hwnd, |state| state.paint = Some(target));
             self.surface = Some(surface);
         }
         self.image = Some(frame.image);
         self.present()?;
         Ok(())
     }
-    pub fn show(&mut self) {
-        self.motion = Motion::Opening(Instant::now());
+    pub fn show(&mut self) -> Result<bool> {
+        let now = Instant::now();
+        self.motion = Motion::Opening(now);
+        change_window_state(self.hwnd, |state| state.opened_at = Some(now));
+        self.buttons = mouse_buttons();
         let _ = self.present();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(self.hwnd);
+            let foreground = self.activate();
+            anyhow::ensure!(
+                SetTimer(Some(self.hwnd), POLL_TIMER, 100, None) != 0,
+                "Panel odak zamanlayıcısı oluşturulamadı"
+            );
             if SetTimer(Some(self.hwnd), FADE_TIMER, 16, None) == 0 {
                 self.motion = Motion::Open;
                 let _ = self.present();
             }
+            Ok(foreground)
         }
+    }
+    fn activate(&self) -> bool {
+        unsafe {
+            if GetForegroundWindow() == self.hwnd {
+                return true;
+            }
+            let requested = SetForegroundWindow(self.hwnd).as_bool();
+            let foreground = GetForegroundWindow() == self.hwnd;
+            requested && foreground
+        }
+    }
+    pub fn poll_outside_click(&mut self) -> bool {
+        let buttons = mouse_buttons();
+        let pressed = buttons & !self.buttons != 0;
+        self.buttons = buttons;
+        if self.closing() {
+            return false;
+        }
+        unsafe {
+            let retry = window_state(self.hwnd).is_some_and(|state| {
+                state.retry_foreground
+                    || state
+                        .opened_at
+                        .is_some_and(|opened_at| opened_at.elapsed() < OPEN_GRACE)
+            });
+            change_window_state(self.hwnd, |state| state.retry_foreground = false);
+            if GetForegroundWindow() == self.hwnd {
+                return false;
+            }
+            if retry {
+                self.activate();
+            }
+            if !pressed || GetForegroundWindow() == self.hwnd {
+                return false;
+            }
+            let mut point = POINT::default();
+            let mut bounds = RECT::default();
+            GetCursorPos(&mut point).is_ok()
+                && GetWindowRect(self.hwnd, &mut bounds).is_ok()
+                && !PtInRect(&bounds, point).as_bool()
+        }
+    }
+    pub fn begin_menu(&self) {
+        change_window_state(self.hwnd, |state| state.menu_open = true);
+        self.activate();
+    }
+    pub fn end_menu(&mut self) -> bool {
+        let foreground = self.activate();
+        self.buttons = mouse_buttons();
+        change_window_state(self.hwnd, |state| {
+            state.menu_open = false;
+            state.retry_foreground = false;
+        });
+        foreground
     }
     pub fn closing(&self) -> bool {
         matches!(self.motion, Motion::Closing(..))
@@ -552,7 +682,10 @@ impl Panel {
         }
         self.tip = None;
         self.motion = Motion::Closing(Instant::now(), self.progress());
-        unsafe { SetTimer(Some(self.hwnd), FADE_TIMER, 16, None) == 0 }
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), POLL_TIMER);
+            SetTimer(Some(self.hwnd), FADE_TIMER, 16, None) == 0
+        }
     }
     fn progress(&self) -> f32 {
         match self.motion {
@@ -615,8 +748,53 @@ impl Drop for Panel {
         self.tip = None;
         unsafe {
             let _ = KillTimer(Some(self.hwnd), FADE_TIMER);
-            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+            let _ = KillTimer(Some(self.hwnd), POLL_TIMER);
+            if window_state(self.hwnd).is_some() {
+                WINDOW_STATE.set(None);
+            }
             let _ = DestroyWindow(self.hwnd);
         }
+    }
+}
+
+fn mouse_buttons() -> u8 {
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
+        .into_iter()
+        .enumerate()
+        .fold(0, |buttons, (index, key)| {
+            if unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0 {
+                buttons | (1 << index)
+            } else {
+                buttons
+            }
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opening_grace_and_internal_activation_do_not_close_panel() {
+        assert!(!close_on_deactivate(
+            Duration::from_millis(299),
+            false,
+            false
+        ));
+        assert!(close_on_deactivate(
+            Duration::from_millis(300),
+            false,
+            false
+        ));
+        assert!(!close_on_deactivate(Duration::from_secs(1), true, false));
+        assert!(!close_on_deactivate(Duration::from_secs(1), false, true));
+    }
+
+    #[test]
+    fn invalid_surface_dimensions_fail_before_gdi_allocation() {
+        assert!(Surface::new(0, 10).is_err());
+        assert!(Surface::new(10, 0).is_err());
+        assert!(Surface::new(u32::MAX, 10).is_err());
+        assert!(Surface::new(i32::MAX as u32, i32::MAX as u32).is_err());
     }
 }

@@ -756,7 +756,7 @@ pub fn panel(
     scroll: f32,
     busy: bool,
     style: PanelStyle,
-) -> PanelImage {
+) -> anyhow::Result<PanelImage> {
     let theme = style.theme;
     let full = Draw {
         fonts,
@@ -769,7 +769,8 @@ pub fn panel(
     let h = (full + 48.0).min(max_height).max(80.0);
     let top = h - 48.0;
     let max_scroll = (full - top).max(0.0);
-    let mut image = Pixmap::new((360.0 * scale).round() as u32, (h * scale).ceil() as u32).unwrap();
+    let mut image = Pixmap::new((360.0 * scale).round() as u32, (h * scale).ceil() as u32)
+        .ok_or_else(|| anyhow::anyhow!("Panel görüntüsü oluşturulamadı"))?;
     if !style.acrylic {
         image.fill(Color::from_rgba8(
             theme.base[0],
@@ -871,11 +872,11 @@ pub fn panel(
             );
         }
     }
-    PanelImage {
+    Ok(PanelImage {
         image,
         max_scroll,
         footer,
-    }
+    })
 }
 pub fn icon_rgba(pm: &Pixmap) -> Vec<u8> {
     let mut data = pm.data().to_vec();
@@ -1030,7 +1031,8 @@ mod tests {
                 0.0,
                 false,
                 style,
-            );
+            )
+            .expect("solid panel image");
             assert_eq!(solid.image.width(), 360);
             assert_eq!(pixel(&solid.image, 1, 1), theme.base);
             let acrylic = panel(
@@ -1046,7 +1048,8 @@ mod tests {
                     acrylic: true,
                     ..style
                 },
-            );
+            )
+            .expect("acrylic panel image");
             assert_eq!(pixel(&acrylic.image, 1, 1), [0; 4]);
             let f = acrylic.footer;
             assert_eq!(pixel(&acrylic.image, 2, f.top as u32 + 5), theme.footer);

@@ -57,7 +57,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             post(MOVE, lp.0);
         }
         0x02A3 => post(LEAVE, 0),
-        WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => post(CHANGED, 0),
+        WM_DISPLAYCHANGE | WM_DPICHANGED => post(CHANGED, 0),
         _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
     LRESULT(0)
@@ -66,8 +66,17 @@ static TASKBAR_CREATED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
 unsafe extern "system" fn observer_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         m if Some(&m) == TASKBAR_CREATED.get() => post(RESTART, 0),
-        WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE | WM_POWERBROADCAST => {
-            post(THEME, 0)
+        // WM_SETTINGCHANGE can carry an untrusted pointer. The main thread
+        // compares the actual appearance instead of reading its lParam.
+        WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE => post(THEME, 0),
+        WM_POWERBROADCAST
+            if matches!(
+                wp.0 as u32,
+                PBT_APMPOWERSTATUSCHANGE | PBT_APMRESUMEAUTOMATIC | PBT_POWERSETTINGCHANGE
+            ) =>
+        {
+            post(THEME, 0);
+            return LRESULT(1);
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED => post(CHANGED, 0),
         crate::native_tray::CALLBACK => match lp.0 as u32 {
@@ -146,9 +155,6 @@ pub fn keys(c: &Config, snapshot: &Snapshot) -> Vec<String> {
             .cloned()
             .collect()
     }
-}
-pub(crate) fn light_theme() -> bool {
-    theme::system_light()
 }
 fn credit_label(n: f64) -> String {
     if n < 1000.0 {
@@ -471,7 +477,7 @@ impl Widget {
         let parent = unsafe { FindWindowW(w!("Shell_TrayWnd"), None)? };
         let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_NOACTIVATE,
+                WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_NOPARENTNOTIFY,
                 CLASS,
                 w!("Kotam"),
                 WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,

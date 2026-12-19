@@ -20,6 +20,9 @@ impl std::fmt::Display for AddFailed {
 impl std::error::Error for AddFailed {}
 pub struct Tray {
     data: NOTIFYICONDATAW,
+    size: u32,
+    logo: bool,
+    rgba: Vec<u8>,
 }
 impl Tray {
     fn image(size: u32, rgba: &[u8], logo: bool) -> Result<HICON> {
@@ -94,7 +97,12 @@ impl Tray {
             }
             return Err(AddFailed.into());
         }
-        Ok(Self { data })
+        Ok(Self {
+            data,
+            size,
+            logo,
+            rgba: if logo { Vec::new() } else { rgba.to_vec() },
+        })
     }
     pub fn rect(&self) -> Option<RECT> {
         let id = NOTIFYICONIDENTIFIER {
@@ -105,18 +113,43 @@ impl Tray {
         };
         unsafe { Shell_NotifyIconGetRect(&id).ok() }
     }
-    pub fn update(&mut self, size: u32, rgba: &[u8], logo: bool, tip: &str) -> Result<()> {
-        let new = Self::image(size, rgba, logo)?;
-        let old = self.data.hIcon;
-        self.data.hIcon = new;
-        Self::tip(&mut self.data, tip);
-        unsafe {
-            let _ = DestroyIcon(old);
-            anyhow::ensure!(
-                Shell_NotifyIconW(NIM_MODIFY, &self.data).as_bool(),
-                "NIM_MODIFY failed"
-            );
+    pub fn update(
+        &mut self,
+        size: u32,
+        rgba: &[u8],
+        logo: bool,
+        tip: &str,
+        present: bool,
+    ) -> Result<()> {
+        let changed = self.size != size || self.logo != logo || (!logo && self.rgba != rgba);
+        let mut data = self.data;
+        Self::tip(&mut data, tip);
+        // The rectangle query also checks whether Explorer still knows the icon.
+        // If it fails, retain the recovery attempt even with unchanged content.
+        if present && !changed && data.szTip == self.data.szTip {
+            return Ok(());
         }
+        if changed {
+            data.hIcon = Self::image(size, rgba, logo)?;
+        }
+        unsafe {
+            if !Shell_NotifyIconW(NIM_MODIFY, &data).as_bool() {
+                if changed {
+                    let _ = DestroyIcon(data.hIcon);
+                }
+                return Err(anyhow::anyhow!("NIM_MODIFY failed"));
+            }
+            if changed {
+                let _ = DestroyIcon(self.data.hIcon);
+                self.size = size;
+                self.logo = logo;
+                self.rgba.clear();
+                if !logo {
+                    self.rgba.extend_from_slice(rgba);
+                }
+            }
+        }
+        self.data = data;
         Ok(())
     }
     pub fn balloon(&self, message: &str) -> bool {

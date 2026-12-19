@@ -1,6 +1,15 @@
 use std::cell::Cell;
 use windows::{
-    Win32::System::{LibraryLoader::*, Registry::*},
+    Wdk::System::SystemServices::RtlGetVersion,
+    Win32::{
+        Foundation::FreeLibrary,
+        System::{
+            LibraryLoader::*,
+            Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
+            Registry::*,
+            SystemInformation::OSVERSIONINFOW,
+        },
+    },
     core::{PCSTR, PCWSTR, w},
 };
 
@@ -81,11 +90,12 @@ impl Theme {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Appearance {
     pub apps: Theme,
     pub taskbar: Theme,
     pub transparency: bool,
+    pub battery_saver: bool,
 }
 
 const PERSONALIZE: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
@@ -113,7 +123,7 @@ pub fn system_light() -> bool {
 }
 
 fn read() -> Appearance {
-    let mut bytes = [0u8; 32];
+    let mut bytes = [0u8; 64];
     let mut size = bytes.len() as u32;
     let palette = unsafe {
         RegGetValueW(
@@ -128,14 +138,18 @@ fn read() -> Appearance {
         .is_ok()
     };
     let palette = if palette {
-        &bytes[..size as usize]
+        bytes.get(..size as usize).unwrap_or(&[])
     } else {
         &[]
     };
+    let mut power = SYSTEM_POWER_STATUS::default();
+    let battery_saver =
+        unsafe { GetSystemPowerStatus(&mut power).is_ok() } && power.SystemStatusFlag != 0;
     Appearance {
         apps: Theme::new(dword(w!("AppsUseLightTheme")).unwrap_or(0) != 0, palette),
         taskbar: Theme::new(system_light(), palette),
         transparency: dword(w!("EnableTransparency")).unwrap_or(1) != 0,
+        battery_saver,
     }
 }
 
@@ -147,17 +161,30 @@ pub fn current() -> Appearance {
     APPEARANCE.with(Cell::get)
 }
 
-pub fn refresh() -> Appearance {
+fn update_appearance(cached: &Cell<Appearance>, appearance: Appearance) -> bool {
+    cached.replace(appearance) != appearance
+}
+
+pub fn refresh() -> bool {
     let appearance = read();
-    APPEARANCE.with(|cached| cached.set(appearance));
-    appearance
+    APPEARANCE.with(|cached| update_appearance(cached, appearance))
+}
+
+fn supports_menu_theme(build: u32) -> bool {
+    build >= 18362
 }
 
 pub fn menu_theme() {
-    // uxtheme is a system dependency of the standard tooltip control.
-    // The optional ordinal APIs are available on recent Windows builds.
+    // The ordinal 135 signature changed in Windows 10 version 1903.
     unsafe {
-        if let Ok(module) = GetModuleHandleW(w!("uxtheme.dll")) {
+        let mut version = OSVERSIONINFOW {
+            dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32,
+            ..Default::default()
+        };
+        if RtlGetVersion(&mut version).is_err() || !supports_menu_theme(version.dwBuildNumber) {
+            return;
+        }
+        if let Ok(module) = LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) {
             if let Some(proc) = GetProcAddress(module, PCSTR(135usize as *const u8)) {
                 let preferred: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(proc);
                 preferred(1);
@@ -166,6 +193,7 @@ pub fn menu_theme() {
                 let flush: unsafe extern "system" fn() = std::mem::transmute(proc);
                 flush();
             }
+            let _ = FreeLibrary(module);
         }
     }
 }
@@ -194,5 +222,51 @@ mod tests {
         assert_eq!(accent_from_palette(&bytes, false), Some([4, 5, 6, 255]));
         assert_eq!(accent_from_palette(&bytes, true), Some([16, 17, 18, 255]));
         assert_eq!(accent_from_palette(&bytes[..19], true), None);
+    }
+
+    #[test]
+    fn ordinal_menu_theme_requires_1903_or_newer() {
+        assert!(!supports_menu_theme(17763));
+        assert!(!supports_menu_theme(18361));
+        assert!(supports_menu_theme(18362));
+        assert!(supports_menu_theme(26100));
+    }
+
+    #[test]
+    fn appearance_updates_only_when_visual_settings_change() {
+        let original = Appearance {
+            apps: Theme::new(false, &[]),
+            taskbar: Theme::new(false, &[]),
+            transparency: true,
+            battery_saver: false,
+        };
+        let cached = Cell::new(original);
+        assert!(!update_appearance(&cached, original));
+        for changed in [
+            Appearance {
+                apps: Theme::new(true, &[]),
+                ..original
+            },
+            Appearance {
+                taskbar: Theme::new(true, &[]),
+                ..original
+            },
+            Appearance {
+                transparency: false,
+                ..original
+            },
+            Appearance {
+                battery_saver: true,
+                ..original
+            },
+            Appearance {
+                apps: Theme::new(false, &[123; 32]),
+                ..original
+            },
+        ] {
+            assert!(update_appearance(&cached, changed));
+            assert!(!update_appearance(&cached, changed));
+            assert!(update_appearance(&cached, original));
+        }
     }
 }
