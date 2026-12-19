@@ -1,0 +1,19 @@
+{
+  "_ornek_zamani":"2026-12-19T20:00:00Z",
+  "_ornek_gecmis":[
+    {"zaman":"2026-12-18T20:00:00Z","havuz":"claude","pencere":"7-day","kullanilan":20,"bilinmiyor":false},
+    {"zaman":"2026-12-19T02:00:00Z","havuz":"claude","pencere":"5-hour","kullanilan":40,"bilinmiyor":false},
+    {"zaman":"2026-12-19T08:00:00Z","havuz":"claude","pencere":"5-hour","kullanilan":64,"bilinmiyor":false},
+    {"zaman":"2026-12-19T14:00:00Z","havuz":"claude","pencere":"7-day","kullanilan":44,"bilinmiyor":false},
+    {"zaman":"2026-12-19T20:00:00Z","havuz":"claude","pencere":"7-day","kullanilan":48,"bilinmiyor":false},
+    {"zaman":"2026-12-19T00:00:00Z","havuz":"codex","pencere":"weekly (7-day)","kullanilan":55,"bilinmiyor":false},
+    {"zaman":"2026-12-19T10:00:00Z","havuz":"codex","pencere":"weekly (7-day)","kullanilan":70,"bilinmiyor":false},
+    {"zaman":"2026-12-19T20:00:00Z","havuz":"codex","pencere":"weekly (7-day)","kullanilan":83,"bilinmiyor":false}
+  ],
+  "claude": {"plan":"max","age_minutes":0,"windows":[{"name":"5-hour","used_percent":22,"resets_at":"2026-12-19T23:40:00Z"},{"name":"7-day","used_percent":48,"resets_at":"2026-12-24T22:00:00Z"},{"name":"extra usage","used_percent":0}]},
+  "codex":{"plan":"plus","age_minutes":28,"warnings":["CodexBar snapshot unreadable; using session measurements (active account not verified)"],"windows":[{"name":"primary (5-hour)","used_percent":51,"resets_at":"2026-12-19T23:30:00Z"},{"name":"weekly (7-day)","used_percent":83,"resets_at":"2026-12-25T10:00:00Z"}]},
+  "antigravity":{"plan":"Google AI Pro","windows":[{"name":"Gemini 5-hour","used_percent":32,"resets_at":"2026-12-19T23:40:00Z"},{"name":"Gemini 7-day","used_percent":12,"resets_at":"2026-12-25T00:00:00Z"},{"name":"Argon 7-day","used_percent":0,"expired":true,"resets_at":"2026-12-19T19:00:00Z"}]},
+  "copilot":{"plan":"Student","windows":[{"name":"premium (monthly)","used_percent":70,"remaining":60,"entitlement":200,"resets_at":"2027-01-01T00:00:00Z"}]},
+  "meshy":{"plan":"439/439 credits","windows":[{"name":"credits used","used_percent":0,"resets_at":"2027-01-01T00:00:00Z"}]},
+  "örnek havuz":{"windows":[{"name":"Argon 7-day","used_percent":55,"expired":true,"resets_at":"2026-12-19T19:00:00Z"}]}
+}
