@@ -53,6 +53,7 @@ fn parse(data: &Value, allowance: Option<f64>, now: Time) -> Pool {
     );
     w.remaining = Some(balance);
     w.entitlement = allowance;
+    w.unknown = false;
     Pool {
         key: "meshy".into(),
         age: Some(0.0),
@@ -97,6 +98,7 @@ mod tests {
         let v = serde_json::from_str(include_str!("../../tests/ornekler/meshy.json")).unwrap();
         assert_eq!(parse(&v, None, now).windows[0].remaining, Some(60.0));
         assert_eq!(parse(&v, None, now).windows[0].used, None);
+        assert!(parse(&v, None, now).windows[0].known(now));
         assert_eq!(parse(&v, Some(200.0), now).windows[0].used, Some(70.0));
         assert!(parse(&Value::Null, None, now).windows.is_empty());
         let source = Meshy {

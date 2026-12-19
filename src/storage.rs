@@ -43,6 +43,68 @@ impl Default for Config {
         }
     }
 }
+impl Config {
+    fn select_initial_tray(&mut self, detected: &[String]) {
+        let mut keys = Vec::new();
+        for key in model::KNOWN
+            .into_iter()
+            .chain(detected.iter().map(String::as_str))
+        {
+            if detected.iter().any(|k| k == key) && !keys.iter().any(|k| k == key) {
+                keys.push(key.to_owned());
+            }
+        }
+        keys.truncate(3);
+        self.tepside = keys;
+    }
+}
+fn config_text(c: &Config) -> Result<String> {
+    let text = format!(
+        r#"# Interface language: otomatik, tr or en.
+dil = {}
+
+# Global refresh interval in minutes: 2, 5, 10 or 15.
+aralik_dk = {}
+
+# Pool keys shown in the system tray.
+tepside = {}
+
+# Enable quota notifications.
+bildirimler = {}
+
+# Start Kotam with Windows.
+windows_ile_baslat = {}
+
+# GitHub CLI account name; empty uses the active account.
+copilot_gh_kullanici = {}
+
+# CodexBar account ID; empty uses automatic selection.
+codex_hesap = {}
+
+# Monthly Meshy credit allowance; 0 shows only the remaining credits.
+meshy_aylik_kredi = {}
+
+# Custom commands. Example (replace ozel = [] when adding a command):
+# [[ozel]]
+# ad = "Example"
+# komut = ["example.exe", "--json"]
+# aralik_dk = 10
+"#,
+        toml::Value::String(c.dil.clone()),
+        c.aralik_dk,
+        toml::Value::try_from(&c.tepside)?,
+        c.bildirimler,
+        c.windows_ile_baslat,
+        toml::Value::String(c.copilot_gh_kullanici.clone().unwrap_or_default()),
+        toml::Value::String(c.codex_hesap.clone().unwrap_or_default()),
+        c.meshy_aylik_kredi.unwrap_or_default(),
+    );
+    #[derive(Serialize)]
+    struct CustomCommands<'a> {
+        ozel: &'a [CustomConfig],
+    }
+    Ok(text + &toml::to_string_pretty(&CustomCommands { ozel: &c.ozel })?)
+}
 pub struct Storage {
     pub dir: PathBuf,
 }
@@ -58,24 +120,39 @@ impl Storage {
         self.dir.join("ayarlar.toml")
     }
     pub fn load_config(&self) -> Result<Config> {
+        self.load_config_with(|c| {
+            crate::providers::sources(c)
+                .iter()
+                .filter(|p| p.detect())
+                .map(|p| p.key().to_owned())
+                .collect()
+        })
+    }
+    fn load_config_with(&self, detect: impl FnOnce(&Config) -> Vec<String>) -> Result<Config> {
         let path = self.settings();
-        let mut c: Config = if path.exists() {
+        let exists = path.exists();
+        let mut c: Config = if exists {
             toml::from_str(&fs::read_to_string(&path)?)?
         } else {
-            Config::default()
+            let mut c = Config::default();
+            c.select_initial_tray(&detect(&c));
+            c
         };
+        c.copilot_gh_kullanici = c.copilot_gh_kullanici.filter(|s| !s.is_empty());
+        c.codex_hesap = c.codex_hesap.filter(|s| !s.is_empty());
+        c.meshy_aylik_kredi = c.meshy_aylik_kredi.filter(|n| *n > 0.0 && n.is_finite());
         if ![2, 5, 10, 15].contains(&c.aralik_dk) {
             c.aralik_dk = 5;
         }
-        c.tepside.sort();
-        c.tepside.dedup();
-        if !path.exists() {
+        let mut seen = std::collections::HashSet::new();
+        c.tepside.retain(|key| seen.insert(key.clone()));
+        if !exists {
             self.save_config(&c)?;
         }
         Ok(c)
     }
     pub fn save_config(&self, c: &Config) -> Result<()> {
-        atomic(&self.settings(), toml::to_string_pretty(c)?.as_bytes())
+        atomic(&self.settings(), config_text(c)?.as_bytes())
     }
     pub fn log(&self, message: &str) {
         let path = self.dir.join("kotam.log");
@@ -126,7 +203,7 @@ impl Storage {
             .iter()
             .flat_map(|p| {
                 p.windows.iter().map(move |w| History {
-                    time: if w.left(now).is_some() {
+                    time: if w.known(now) {
                         p.observed.unwrap_or(now)
                     } else {
                         now
@@ -134,7 +211,8 @@ impl Storage {
                     pool: p.key.clone(),
                     window: w.name.clone(),
                     used: w.used,
-                    unknown: w.left(now).is_none(),
+                    unknown: !w.known(now),
+                    remaining: w.remaining,
                 })
             })
             .collect();
@@ -176,6 +254,8 @@ pub struct History {
     pub used: Option<f64>,
     #[serde(rename = "bilinmiyor")]
     pub unknown: bool,
+    #[serde(default, rename = "kalan", skip_serializing_if = "Option::is_none")]
+    pub remaining: Option<f64>,
 }
 fn read_history(path: &Path) -> impl Iterator<Item = History> {
     fs::File::open(path)
@@ -280,6 +360,92 @@ mod tests {
         assert!(previous.ozel.is_empty());
     }
     #[test]
+    fn initial_tray_and_commented_config() {
+        let dir = PathBuf::from("target").join(format!("test-config-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = Storage { dir };
+        let detected = |keys: &[&str]| keys.iter().map(|k| (*k).into()).collect::<Vec<String>>();
+        let mut c = store
+            .load_config_with(|_| {
+                detected(&["Demo", "meshy", "copilot", "codex", "claude", "antigravity"])
+            })
+            .unwrap();
+        assert_eq!(c.tepside, ["claude", "codex", "antigravity"]);
+        let original = fs::read_to_string(store.settings()).unwrap();
+        let mut c2 = store
+            .load_config_with(|_| panic!("Existing settings must not trigger initial detection"))
+            .unwrap();
+        assert_eq!(c2.tepside, c.tepside);
+        assert!(c2.copilot_gh_kullanici.is_none());
+        assert!(c2.codex_hesap.is_none());
+        assert!(c2.meshy_aylik_kredi.is_none());
+        assert_eq!(fs::read_to_string(store.settings()).unwrap(), original);
+        c2.aralik_dk = 10;
+        c2.meshy_aylik_kredi = Some(1200.0);
+        c2.copilot_gh_kullanici = Some("example-user".into());
+        c2.ozel.push(CustomConfig {
+            ad: "Demo".into(),
+            komut: vec!["C:/path with spaces/demo.exe".into(), "--json".into()],
+            aralik_dk: 6,
+        });
+        store.save_config(&c2).unwrap();
+        let updated = fs::read_to_string(store.settings()).unwrap();
+        assert_eq!(
+            original
+                .lines()
+                .filter(|l| l.starts_with('#'))
+                .collect::<Vec<_>>(),
+            updated
+                .lines()
+                .filter(|l| l.starts_with('#'))
+                .collect::<Vec<_>>()
+        );
+        let restored = store.load_config_with(|_| unreachable!()).unwrap();
+        assert_eq!(restored.aralik_dk, 10);
+        assert_eq!(restored.meshy_aylik_kredi, Some(1200.0));
+        assert_eq!(
+            restored.copilot_gh_kullanici.as_deref(),
+            Some("example-user")
+        );
+        assert_eq!(restored.ozel[0].komut, c2.ozel[0].komut);
+        c.select_initial_tray(&detected(&["Demo", "meshy", "copilot", "Other"]));
+        assert_eq!(c.tepside, ["copilot", "meshy", "Demo"]);
+        c.select_initial_tray(&detected(&["Demo"]));
+        assert_eq!(c.tepside, ["Demo"]);
+        c.select_initial_tray(&[]);
+        assert!(c.tepside.is_empty());
+        fs::remove_file(store.settings()).unwrap();
+        fs::remove_dir(store.dir).unwrap();
+    }
+    #[test]
+    fn credit_only_history_and_notices() {
+        let dir = PathBuf::from("target").join(format!("test-credits-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = Storage { dir };
+        let now = chrono::Utc::now();
+        let s = model::parse(
+            r#"{"meshy":{"windows":[{"name":"credits used","remaining":439}]}}"#,
+            now,
+        )
+        .unwrap();
+        let rows = store.append(&s, now).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].unknown);
+        assert_eq!(rows[0].used, None);
+        assert_eq!(rows[0].remaining, Some(439.0));
+        let json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(store.history_path()).unwrap()).unwrap();
+        assert_eq!(json["kullanilan"], serde_json::Value::Null);
+        assert_eq!(json["bilinmiyor"], false);
+        assert_eq!(json["kalan"], 439.0);
+        let mut notices = Notices::default();
+        assert!(notices.update(&s, now, true).is_empty());
+        assert!(notices.states.is_empty());
+        assert_eq!(s.pools[4].mode(now), model::Mode::Unknown);
+        fs::remove_file(store.history_path()).unwrap();
+        fs::remove_dir(store.dir).unwrap();
+    }
+    #[test]
     fn notifications_and_reset() {
         let now = chrono::Utc::now();
         let mut s = Snapshot {
@@ -343,6 +509,7 @@ mod tests {
                 window: w.name.clone(),
                 used: w.used,
                 unknown: w.unknown,
+                remaining: w.remaining,
             })
             .collect::<Vec<_>>();
         assert_eq!(trend(&rows, "claude", now), vec![(1.0, Some(60.0))]);

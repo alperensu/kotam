@@ -42,18 +42,18 @@ Settings, quota-only history (retained for seven days), notification state and l
 
 ## Settings
 
-`%APPDATA%/Kotam/ayarlar.toml` is created on first launch. Restart Kotam after manually editing it. The GUI supports Turkish and English. The settings keys retain their Turkish names.
+`%APPDATA%/Kotam/ayarlar.toml` is created on first launch with all settings and English comments. Menu changes retain the documented settings and comments. Restart Kotam after manually editing it. The GUI supports Turkish and English. The settings keys retain their Turkish names.
 
 | Key | Meaning |
 | --- | --- |
 | `dil` | `"otomatik"` (Windows UI language), `"tr"`, or `"en"`. |
 | `aralik_dk` | Global refresh interval in minutes: 2, 5, 10 or 15 (default 5). Provider minimums also apply to manual refresh. |
-| `tepside` | Array of pool keys shown in the tray: `claude`, `codex`, `antigravity`, `copilot`, `meshy`. Undetected providers are disabled in the menu. |
+| `tepside` | Array of pool keys shown in the tray. On first launch, up to three detected providers are selected in this order: `claude`, `codex`, `antigravity`, `copilot`, `meshy`, then custom commands. Undetected providers are disabled in the menu. |
 | `bildirimler` | Enable quota notifications (default true). |
 | `windows_ile_baslat` | Start with Windows; managed via the tray menu. |
-| `copilot_gh_kullanici` | Optional GitHub CLI account name. Omit for active account. |
-| `codex_hesap` | Optional CodexBar snapshot account ID. If set, unscoped session fallback is disabled. |
-| `meshy_aylik_kredi` | Optional positive monthly credit allowance. Omit to show only remaining credits. |
+| `copilot_gh_kullanici` | Optional GitHub CLI account name. Empty uses the active account. |
+| `codex_hesap` | Optional CodexBar snapshot account ID. Empty uses automatic selection. If set, unscoped session fallback is disabled. |
+| `meshy_aylik_kredi` | Positive monthly credit allowance. Default 0 shows only remaining credits without percentage notifications. |
 | `[[ozel]]` | Custom providers (none by default). |
 
 ### Custom commands
@@ -66,7 +66,7 @@ Each command uses `ad` (pool name), `komut` (executable followed by separate arg
 
 The timestamp is ISO 8601 with timezone. A missing percentage is unknown; missing duration or reset time hides the pacing marker. A multi-pool object such as `{"claude": {...}, "codex": {...}}` also works. On duplicate pool keys, the last custom source takes precedence.
 
-To opt in to an existing `limit.py` script supporting `--json`:
+To opt in to an existing `limit.py` script supporting `--json`, replace the default `ozel = []` line with:
 
 ```toml
 [[ozel]]
@@ -76,6 +76,18 @@ aralik_dk = 10
 ```
 
 Only configure executables you trust. Keep command output limited to quota data and safe display text.
+
+## Troubleshooting
+
+If Copilot quota is missing, select the GitHub CLI account with `copilot_gh_kullanici`. For CLI request failures, check `gh auth status`.
+
+Generate a diagnostic PNG with real readings from detected providers and the configured tray icons:
+
+```powershell
+./kotam.exe --canli-png ./diagnostic/panel.png --dil en
+```
+
+The optional `--dil tr|en` overrides the configured language. The command uses the normal provider authentication and requests once, saves the panel and `simge-<pool>-32.png` files alongside it, and exits without updating history or notification state. The images contain live quota information.
 
 ## Contribute
 

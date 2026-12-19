@@ -57,9 +57,15 @@ impl Provider for Copilot {
     fn read(&mut self, io: &dyn Io, now: Time) -> Vec<Pool> {
         vec![match self.request(io) {
             Ok(data) => parse(&data, now),
-            Err(e) => unknown(self.key(), e),
+            Err(_) => unavailable("gh request failed"),
         }]
     }
+}
+fn unavailable(warning: &str) -> Pool {
+    let mut pool = unknown("copilot", warning);
+    pool.windows
+        .push(window("premium (monthly)".into(), None, None));
+    pool
 }
 fn parse(data: &Value, now: Time) -> Pool {
     let snap = &data["quota_snapshots"]["premium_interactions"];
@@ -86,7 +92,7 @@ fn parse(data: &Value, now: Time) -> Pool {
         .filter(|v| *v > 0.0)
         .zip(snap["remaining"].as_f64().filter(|v| *v >= 0.0))
     else {
-        return unknown("copilot", "Copilot premium quota fields missing/invalid");
+        return unavailable("Copilot premium quota fields missing/invalid");
     };
     let pct = snap["percent_remaining"]
         .as_f64()
@@ -128,11 +134,43 @@ mod tests {
                 token: None,
                 result: Ok("{".into()),
             },
+            Reply::Command {
+                args: &["api", "copilot_internal/user", "--hostname", "github.com"],
+                token: None,
+                result: Err(Error::Process),
+            },
+            Reply::Command {
+                args: &["api", "copilot_internal/user", "--hostname", "github.com"],
+                token: None,
+                result: Ok("{}".into()),
+            },
+            Reply::Command {
+                args: &["api", "copilot_internal/user", "--hostname", "github.com"],
+                token: None,
+                result: Ok(
+                    r#"{"quota_snapshots":{"premium_interactions":{"unlimited":true}}}"#.into(),
+                ),
+            },
         ]);
         let now = chrono::Utc::now();
         assert_eq!(p.read(&fake, now)[0].windows[0].remaining, Some(60.0));
         p.user = None;
-        assert!(p.read(&fake, now)[0].windows.is_empty());
+        let failed = &p.read(&fake, now)[0];
+        assert!(failed.windows[0].unknown);
+        assert_eq!(failed.warnings, ["gh request failed"]);
+        let failed = &p.read(&fake, now)[0];
+        assert!(failed.windows[0].unknown);
+        assert_eq!(failed.warnings, ["gh request failed"]);
+        let missing = &p.read(&fake, now)[0];
+        assert!(missing.windows[0].unknown);
+        assert_eq!(
+            missing.warnings,
+            ["Copilot premium quota fields missing/invalid"]
+        );
+        let unlimited = &p.read(&fake, now)[0];
+        assert!(unlimited.windows[0].unlimited);
+        assert!(unlimited.windows[0].known(now));
+        assert_eq!(unlimited.windows[0].left(now), None);
         assert!(
             !Copilot {
                 paths: None,
@@ -148,7 +186,12 @@ mod tests {
         let p = parse(&v, now);
         assert_eq!(p.plan, "Pro");
         assert_eq!(p.windows[0].used, Some(70.0));
-        assert!(parse(&Value::Null, now).windows.is_empty());
+        let missing = parse(&Value::Null, now);
+        assert!(missing.windows[0].unknown);
+        assert_eq!(
+            missing.warnings,
+            ["Copilot premium quota fields missing/invalid"]
+        );
         assert!(
             parse(
                 &serde_json::json!({"quota_snapshots":{"premium_interactions":{"unlimited":true}}}),

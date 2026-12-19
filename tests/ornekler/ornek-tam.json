@@ -14,6 +14,6 @@
   "codex":{"plan":"plus","age_minutes":28,"warnings":["CodexBar snapshot unreadable; using session measurements (active account not verified)"],"windows":[{"name":"primary (5-hour)","used_percent":51,"resets_at":"2026-12-19T23:30:00Z"},{"name":"weekly (7-day)","used_percent":83,"resets_at":"2026-12-25T10:00:00Z"}]},
   "antigravity":{"plan":"Google AI Pro","windows":[{"name":"Gemini 5-hour","used_percent":32,"resets_at":"2026-12-19T23:40:00Z"},{"name":"Gemini 7-day","used_percent":12,"resets_at":"2026-12-25T00:00:00Z"},{"name":"Argon 7-day","used_percent":0,"expired":true,"resets_at":"2026-12-19T19:00:00Z"}]},
   "copilot":{"plan":"Student","windows":[{"name":"premium (monthly)","used_percent":70,"remaining":60,"entitlement":200,"resets_at":"2027-01-01T00:00:00Z"}]},
-  "meshy":{"windows":[{"name":"credits used","used_percent":0,"remaining":439,"entitlement":439,"resets_at":"2027-01-01T00:00:00Z"}]},
+  "meshy":{"windows":[{"name":"credits used","remaining":439,"resets_at":"2027-01-01T00:00:00Z"}]},
   "Demo":{"windows":[{"name":"Argon 7-day","used_percent":55,"expired":true,"resets_at":"2026-12-19T19:00:00Z"}]}
 }

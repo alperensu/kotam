@@ -166,6 +166,13 @@ fn round(pm: &mut Pixmap, rect: (f32, f32, f32, f32), r: f32, rgb: Rgb, scale: f
         );
     }
 }
+fn credit_icon_label(balance: f64) -> String {
+    if balance >= 1000.0 {
+        format!("{:.0}k", balance / 1000.0)
+    } else {
+        format!("{:.0}", balance.floor())
+    }
+}
 pub fn icon(fonts: &mut Fonts, p: &Pool, now: Time, initial: bool, size: u32) -> Pixmap {
     let mut pm = Pixmap::new(size, size).unwrap();
     let n = size as f32;
@@ -192,12 +199,14 @@ pub fn icon(fonts: &mut Fonts, p: &Pool, now: Time, initial: bool, size: u32) ->
     let credit_balance = p
         .windows
         .iter()
-        .find(|w| p.key == "meshy" && w.entitlement.is_none() && !w.unlimited)
-        .and_then(|w| w.remaining);
-    let unlimited = p.windows.iter().any(|w| w.unlimited);
+        .filter(|_| p.key == "meshy")
+        .find_map(|w| w.credit_balance(now));
+    let unlimited = p.windows.iter().any(|w| w.unlimited && w.known(now));
     let color = if initial {
         UNKNOWN
-    } else if credit_balance.is_some() || unlimited {
+    } else if credit_balance.is_some() {
+        TEXT
+    } else if unlimited {
         OK
     } else {
         status(left)
@@ -222,19 +231,19 @@ pub fn icon(fonts: &mut Fonts, p: &Pool, now: Time, initial: bool, size: u32) ->
         } else if unlimited {
             "∞".into()
         } else if let Some(balance) = credit_balance {
-            if balance >= 1000.0 {
-                format!("{:.0}k", balance / 1000.0)
-            } else {
-                format!("{balance:.0}")
-            }
+            credit_icon_label(balance)
         } else {
             left.map_or_else(|| "?".into(), |v| format!("{:.0}", v.min(99.0)))
         };
-        let px = n * if label.chars().count() > 2 {
+        let mut px = n * if label.chars().count() > 2 {
             0.46
         } else {
             0.62
         };
+        let width = fonts.width(&label, px, 700.0);
+        if width > n * 0.94 {
+            px *= n * 0.94 / width;
+        }
         let width = fonts.width(&label, px, 700.0);
         fonts.draw(
             &mut pm,
@@ -399,16 +408,20 @@ impl Draw<'_> {
                 y += 16.0;
                 continue;
             }
-            if w.unlimited || (p.key == "meshy" && w.entitlement.is_none() && w.remaining.is_some())
-            {
+            let credits = (p.key == "meshy").then(|| w.credit_balance(now)).flatten();
+            if (w.unlimited && w.known(now)) || credits.is_some() {
                 let label = if w.unlimited {
                     i18n::t("unlimited").into()
                 } else {
-                    i18n::count(w.remaining.unwrap_or_default(), None, true)
+                    i18n::credits(credits.unwrap_or_default())
                 };
                 self.text(&w.label(), 28.0, y, 12.0, 400.0, MUTE);
-                self.right(&label, 352.0, y, 16.0, 600.0, TEXT);
+                self.right(&label, 352.0, y, 20.0, 600.0, TEXT);
                 y += 24.0;
+                if let Some(t) = w.reset {
+                    self.text(&i18n::reset(t, now), 28.0, y, 12.0, 400.0, FAINT);
+                    y += 16.0;
+                }
                 continue;
             }
             let label = left.map_or_else(|| i18n::t("unknown").into(), i18n::remaining);
@@ -655,5 +668,18 @@ mod tests {
         };
         assert_eq!(bar_fraction(w.left(now).unwrap()), 0.6);
         assert_eq!(marker_fraction(&w, now), Some(0.8));
+    }
+    #[test]
+    fn credit_balance_icon_labels() {
+        assert_eq!(credit_icon_label(439.0), "439");
+        assert_eq!(credit_icon_label(1000.0), "1k");
+        assert_eq!(credit_icon_label(12000.0), "12k");
+        let now = chrono::Utc::now();
+        let s = model::parse(
+            r#"{"meshy":{"windows":[{"name":"credits used","remaining":439}]}}"#,
+            now,
+        )
+        .unwrap();
+        assert_eq!(i18n::tooltip(&s.pools[4], now, false), "Meshy · 439 kredi");
     }
 }

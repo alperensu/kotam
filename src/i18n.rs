@@ -205,6 +205,12 @@ pub fn count(n: f64, total: Option<f64>, credits: bool) -> String {
         (Lang::En, false) => format!("{value} requests left"),
     }
 }
+pub fn credits(n: f64) -> String {
+    match current() {
+        Lang::Tr => format!("{n:.0} kredi"),
+        Lang::En => format!("{n:.0} credits"),
+    }
+}
 pub fn age(age: f64) -> String {
     match current() {
         Lang::Tr => format!("veri {age:.0} dk önce"),
@@ -317,8 +323,13 @@ pub fn warning(s: &str) -> String {
         )
     } else if lower.contains("copilot premium quota fields missing") {
         (
-            "Copilot premium limit alanları eksik veya geçersiz",
-            "Copilot premium quota fields missing or invalid",
+            "Bu GitHub hesabında Copilot kotası bulunamadı; ayar dosyasında copilot_gh_kullanici ile hesap seçin",
+            "No Copilot quota found for this GitHub account; select an account with copilot_gh_kullanici in the settings file",
+        )
+    } else if lower == "gh request failed" {
+        (
+            "gh isteği başarısız; `gh auth status` ile oturumu kontrol edin",
+            "gh request failed; check your session with `gh auth status`",
         )
     } else if lower.contains("copilot quota failed") || lower.contains("gh api copilot") {
         ("Copilot kullanımı alınamadı", "Copilot usage unavailable")
@@ -353,19 +364,20 @@ pub fn tooltip(pool: &Pool, now: Time, initial: bool) -> String {
         if initial {
             break;
         }
+        if pool.key == "meshy"
+            && let Some(n) = w.credit_balance(now)
+        {
+            s.push_str(&format!(" · {}", credits(n)));
+            continue;
+        }
         let label = if w.label() == "5 saatlik" {
             "5 saat".into()
         } else {
             w.label()
         };
         s.push_str(&format!(" · {label}"));
-        if w.unlimited {
+        if w.unlimited && w.known(now) {
             s.push_str(&format!(" {}", t("unlimited")));
-        } else if pool.key == "meshy"
-            && w.entitlement.is_none()
-            && let Some(n) = w.remaining
-        {
-            s.push_str(&format!(" {}", count(n, None, true)));
         } else if let Some(left) = w.left(now) {
             s.push_str(&format!(" {}", tooltip_percent(left)));
             if let Some(t) = w.reset {

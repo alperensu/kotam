@@ -137,7 +137,7 @@ Segoe UI Türkçe ğ ş İ ı karakterlerini çizer. Dosyalar: `C:\Windows\Fonts
 ## Components
 
 - **Havuz bloğu:** üst satır: renkli nokta + havuz adı (`section`) + plan etiketi (`body`, `text-mute`) + sağda mod etiketi (Tam / Dengeli / Eko, `body`; Tam `ok`, Dengeli `warn`, Eko `bad` renginde metin, kutu yok). Altında her pencere için bir satır.
-- **Pencere satırı:** solda pencere adı (`body`, `text-mute`), sağda kalan (`number`). Altında 6 px çubuk: iz `surface-raised`, dolgu = kullanılan kısım, renk kalan eşiğine göre; zaman işareti 1 px × 10 px. En altta `body` `text-faint`: "Sıfırlanma 3 sa 6 dk sonra · 02:40".
+- **Pencere satırı:** solda pencere adı (`body`, `text-mute`), sağda kalan (`number`). Altında 6 px çubuk: iz `surface-raised`, dolgu = kalan kısım (yazan rakamla aynı uzunluk), renk kalan eşiğine göre; zaman işareti 1 px × 10 px, eşit harcamada olması gereken kalanı (1 − geçen kesir) gösterir; dolgu işaretin solundaysa hızlı harcanıyor. En altta `body` `text-faint`: "Sıfırlanma 3 sa 6 dk sonra · 02:40".
 - **Gidişat çizgisi:** havuzun en dar penceresi için son 24 saatin kalan % çizgisi, 24 px yüksek, 1.5 px çizgi `text-mute`, altı dolgusuz.
 - **Uyarı satırı:** `warn` renginde küçük metin, ikon yok.
 - **Alt bilgi:** "Güncellendi 23:41 · Yenile" (`button-ghost`), ölçülemeyen abonelikler için tek satır not.

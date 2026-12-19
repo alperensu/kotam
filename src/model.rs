@@ -123,6 +123,13 @@ pub fn parse(json: &str, now: Time) -> anyhow::Result<Snapshot> {
                 let used = w["used_percent"]
                     .as_f64()
                     .filter(|n| (0.0..=100.0).contains(n));
+                let remaining = w["remaining"].as_f64().filter(|n| *n >= 0.0);
+                let entitlement = w["entitlement"].as_f64();
+                let unlimited = w["unlimited"].as_bool() == Some(true);
+                let credit_balance = pool.key == "meshy"
+                    && w["used_percent"].is_null()
+                    && entitlement.is_none()
+                    && remaining.is_some();
                 let reset = w["resets_at"]
                     .as_str()
                     .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
@@ -146,7 +153,7 @@ pub fn parse(json: &str, now: Time) -> anyhow::Result<Snapshot> {
                 });
                 let unknown = pool_unknown
                     || targeted_or_global
-                    || used.is_none()
+                    || (used.is_none() && !unlimited && !credit_balance)
                     || w["stale"].as_bool() == Some(true)
                     || w["expired"].as_bool() == Some(true)
                     || reset.is_some_and(|t| t <= now)
@@ -157,10 +164,10 @@ pub fn parse(json: &str, now: Time) -> anyhow::Result<Snapshot> {
                     name: name.into(),
                     used,
                     reset,
-                    remaining: w["remaining"].as_f64(),
-                    entitlement: w["entitlement"].as_f64(),
+                    remaining,
+                    entitlement,
                     length_minutes: w["length_minutes"].as_f64(),
-                    unlimited: w["unlimited"].as_bool() == Some(true),
+                    unlimited,
                     unknown,
                 });
             }
@@ -176,11 +183,21 @@ pub fn parse(json: &str, now: Time) -> anyhow::Result<Snapshot> {
     Ok(result)
 }
 impl Window {
+    pub fn known(&self, now: Time) -> bool {
+        !self.unknown && self.reset.is_none_or(|t| t > now)
+    }
     pub fn left(&self, now: Time) -> Option<f64> {
-        if self.unknown || self.reset.is_some_and(|t| t <= now) {
+        if !self.known(now) || self.unlimited {
             None
         } else {
             self.used.map(|u| 100.0 - u)
+        }
+    }
+    pub fn credit_balance(&self, now: Time) -> Option<f64> {
+        if self.known(now) && !self.unlimited && self.entitlement.is_none() && self.used.is_none() {
+            self.remaining
+        } else {
+            None
         }
     }
     pub fn extra(&self) -> bool {
@@ -286,7 +303,8 @@ mod tests {
         assert_eq!(s.pools[1].plan, "Plus");
         assert_eq!(s.pools[2].windows[0].label(), "Gemini 5 saatlik");
         assert_eq!(s.pools[3].windows[0].remaining, Some(60.0));
-        assert_eq!(s.pools[4].windows[0].left(now()), Some(100.0));
+        assert_eq!(s.pools[4].windows[0].left(now()), None);
+        assert_eq!(s.pools[4].windows[0].credit_balance(now()), Some(439.0));
         assert_eq!(s.pools[5].windows[0].label(), "Argon haftalık");
     }
     #[test]

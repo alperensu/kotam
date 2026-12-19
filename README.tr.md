@@ -42,18 +42,18 @@ Ayarlar, limit ölçümlerinin yedi günlük geçmişi, bildirim durumu ve günl
 
 ## Ayarlar
 
-`%APPDATA%/Kotam/ayarlar.toml` ilk açılışta oluşturulur. Dosyayı elle düzenledikten sonra Kotam'ı yeniden başlatın. Arayüz Türkçe ve İngilizcedir. Ayar anahtarları Türkçe olarak korunmuştur.
+`%APPDATA%/Kotam/ayarlar.toml` ilk açılışta tüm ayarları ve İngilizce yorumlarıyla oluşturulur. Menüden yapılan değişikliklerde belgelenmiş ayarlar ve yorumlar korunur. Dosyayı elle düzenledikten sonra Kotam'ı yeniden başlatın. Arayüz Türkçe ve İngilizcedir. Ayar anahtarları Türkçe olarak korunmuştur.
 
 | Anahtar | Anlamı |
 | --- | --- |
 | `dil` | `"otomatik"` (Windows arayüz dili), `"tr"` veya `"en"`. |
 | `aralik_dk` | Genel yenileme aralığı, dakika: 2, 5, 10 veya 15 (varsayılan 5). Elle yenilemede de sağlayıcı alt sınırları geçerlidir. |
-| `tepside` | Tepside gösterilen havuz anahtarları: `claude`, `codex`, `antigravity`, `copilot`, `meshy`. Algılanmayan sağlayıcılar menüde pasiftir. |
+| `tepside` | Tepside gösterilen havuz anahtarları. İlk açılışta algılanan sağlayıcılardan en fazla üçü şu sırayla seçilir: `claude`, `codex`, `antigravity`, `copilot`, `meshy`, ardından özel komutlar. Algılanmayan sağlayıcılar menüde pasiftir. |
 | `bildirimler` | Limit bildirimlerini etkinleştirir (varsayılan true). |
 | `windows_ile_baslat` | Windows ile başlatma; tepsi menüsünden yönetilir. |
 | `copilot_gh_kullanici` | İsteğe bağlı GitHub CLI hesabı. Boşsa etkin hesap. |
-| `codex_hesap` | İsteğe bağlı CodexBar hesap kimliği. Seçildiğinde hesapsız oturum yedeği kullanılmaz. |
-| `meshy_aylik_kredi` | İsteğe bağlı pozitif aylık kredi hakkı. Boşsa yalnız kalan kredi gösterilir. |
+| `codex_hesap` | İsteğe bağlı CodexBar hesap kimliği. Boşsa otomatik seçim yapılır. Seçildiğinde hesapsız oturum yedeği kullanılmaz. |
+| `meshy_aylik_kredi` | Pozitif aylık kredi hakkı. Varsayılan 0, yüzde bildirimi olmadan yalnız kalan krediyi gösterir. |
 | `[[ozel]]` | İsteğe bağlı özel sağlayıcılar (varsayılan yok). |
 
 ### Özel komutlar
@@ -66,7 +66,7 @@ Her komut `ad` (havuz adı), `komut` (çalıştırılabilir dosya ve ayrı argü
 
 Tarih saat dilimi içeren ISO 8601 biçimindedir. Yüzde yoksa bilinmiyor kabul edilir; pencere uzunluğu veya sıfırlanma tarihi eksikse zaman işareti gizlenir. `{"claude": {...}, "codex": {...}}` gibi çok havuzlu nesne de desteklenir. Aynı havuz anahtarı için son ayarlanan özel kaynak önceliklidir.
 
-`--json` destekleyen mevcut bir `limit.py` betiğini isteğe bağlı kullanmak için:
+`--json` destekleyen mevcut bir `limit.py` betiğini isteğe bağlı kullanmak için varsayılan `ozel = []` satırını aşağıdakiyle değiştirin.
 
 ```toml
 [[ozel]]
@@ -76,6 +76,18 @@ aralik_dk = 10
 ```
 
 Yalnız güvendiğiniz çalıştırılabilir dosyaları ayarlayın. Çıktıda limit verileri ve güvenli arayüz metinleri kullanın.
+
+## Sorun giderme
+
+Copilot kotası bulunamazsa `copilot_gh_kullanici` ile GitHub CLI hesabını seçin. CLI isteği başarısızsa `gh auth status` ile oturumu kontrol edin.
+
+Algılanan sağlayıcılardan gerçek ölçümlerle panelin ve ayarlı tepsi simgelerinin tanı görsellerini oluşturun.
+
+```powershell
+./kotam.exe --canli-png ./tani/panel.png --dil tr
+```
+
+İsteğe bağlı `--dil tr|en` ayarlı dili geçersiz kılar. Komut normal sağlayıcı kimlik doğrulaması ve istekleriyle bir kez ölçüm alır, paneli ve aynı klasöre `simge-<havuz>-32.png` dosyalarını kaydeder, geçmişi veya bildirim durumunu güncellemeden çıkar. Görseller canlı kota bilgileri içerir.
 
 ## Katkı
 

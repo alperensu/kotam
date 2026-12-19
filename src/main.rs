@@ -249,6 +249,18 @@ struct Source {
     pools: Vec<Pool>,
     next: Instant,
 }
+fn tray_keys(config: &Config, snapshot: &Snapshot) -> Vec<String> {
+    let mut keys: Vec<_> = config
+        .tepside
+        .iter()
+        .filter(|key| snapshot.pools.iter().any(|p| &p.key == *key))
+        .cloned()
+        .collect();
+    if keys.is_empty() {
+        keys.push("kotam".into());
+    }
+    keys
+}
 impl Source {
     fn new(provider: Box<dyn providers::Provider>) -> Self {
         let pools = if provider.detect() {
@@ -324,16 +336,7 @@ impl App {
         }
     }
     fn sync_icons(&mut self) {
-        let mut keys: Vec<_> = self
-            .config
-            .tepside
-            .iter()
-            .filter(|key| self.snapshot.pools.iter().any(|p| &p.key == *key))
-            .cloned()
-            .collect();
-        if keys.is_empty() {
-            keys.push("kotam".into());
-        }
+        let keys = tray_keys(&self.config, &self.snapshot);
         self.icons.retain(|key, _| keys.contains(key));
         for (key, item) in &self.menus.pools {
             let detected = self.snapshot.pools.iter().any(|p| &p.key == key);
@@ -787,10 +790,96 @@ fn run() -> Result<()> {
     }
     Ok(())
 }
+fn live_args(args: &[std::ffi::OsString]) -> Result<(PathBuf, Option<&str>)> {
+    anyhow::ensure!(
+        args.len() == 2
+            || (args.len() == 4 && args[2] == "--dil" && (args[3] == "tr" || args[3] == "en")),
+        "Kullanım: --canli-png <yol> [--dil tr|en]"
+    );
+    anyhow::ensure!(!args[1].is_empty(), "PNG yolu boş");
+    Ok((
+        PathBuf::from(&args[1]),
+        args.get(3).and_then(|s| s.to_str()),
+    ))
+}
+fn live_snapshot(config: &Config, io: &dyn providers::Io) -> Snapshot {
+    let mut pools: Vec<Pool> = Vec::new();
+    for mut provider in providers::sources(config) {
+        if provider.detect() {
+            for pool in provider.read(io, Utc::now()) {
+                if let Some(previous) = pools.iter_mut().find(|p| p.key == pool.key) {
+                    *previous = pool;
+                } else {
+                    pools.push(pool);
+                }
+            }
+        }
+    }
+    Snapshot {
+        pools,
+        measured: Some(Utc::now()),
+    }
+}
+fn icon_file_key(key: &str) -> String {
+    let mut name = String::new();
+    for b in key.bytes() {
+        if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+            name.push(char::from(b));
+        } else {
+            name.push_str(&format!("%{b:02X}"));
+        }
+    }
+    name
+}
+fn live_png(args: &[std::ffi::OsString]) -> Result<()> {
+    let (path, lang) = live_args(args)?;
+    let store = Storage::open()?;
+    let config = store.load_config()?;
+    i18n::install(lang.unwrap_or(&config.dil));
+    let snapshot = live_snapshot(&config, &providers::NativeIo);
+    let now = Utc::now();
+    let mut fonts = Fonts::load()?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    render::panel(
+        &mut fonts,
+        &snapshot,
+        &store.history(now),
+        now,
+        1.0,
+        30_000.0,
+        0.0,
+        false,
+        false,
+    )
+    .image
+    .save_png(&path)?;
+    for key in tray_keys(&config, &snapshot) {
+        let empty = Pool {
+            key: key.clone(),
+            ..Default::default()
+        };
+        let pool = snapshot
+            .pools
+            .iter()
+            .find(|p| p.key == key)
+            .unwrap_or(&empty);
+        render::icon(&mut fonts, pool, now, false, 32)
+            .save_png(parent.join(format!("simge-{}-32.png", icon_file_key(&key))))?;
+    }
+    Ok(())
+}
 fn debug(args: &[std::ffi::OsString]) -> Result<bool> {
     let Some(mode) = args.first().and_then(|s| s.to_str()) else {
         return Ok(false);
     };
+    if mode == "--canli-png" {
+        live_png(args)?;
+        return Ok(true);
+    }
     if !["--panel-png", "--simge-png"].contains(&mode) {
         return Ok(false);
     }
@@ -855,5 +944,37 @@ fn main() {
         .context("Kotam başlatılamadı");
     if result.is_err() {
         std::process::exit(1);
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn live_png_arguments() {
+        let args = |values: &[&str]| {
+            values
+                .iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>()
+        };
+        let a = args(&["--canli-png", "panel with spaces.png"]);
+        assert_eq!(
+            live_args(&a).unwrap(),
+            (PathBuf::from("panel with spaces.png"), None)
+        );
+        let a = args(&["--canli-png", "panel.png", "--dil", "en"]);
+        assert_eq!(live_args(&a).unwrap().1, Some("en"));
+        let a = args(&["--canli-png", "panel.png", "--dil", "tr"]);
+        assert_eq!(live_args(&a).unwrap().1, Some("tr"));
+        for values in [
+            vec!["--canli-png"],
+            vec!["--canli-png", ""],
+            vec!["--canli-png", "panel.png", "--dil"],
+            vec!["--canli-png", "panel.png", "--dil", "de"],
+            vec!["--canli-png", "panel.png", "--ornek", "example.json"],
+        ] {
+            assert!(live_args(&args(&values)).is_err());
+        }
+        assert_eq!(icon_file_key("../x"), "%2E%2E%2Fx");
     }
 }
