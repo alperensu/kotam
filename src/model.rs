@@ -416,4 +416,26 @@ mod tests {
         };
         assert!(tooltip(&p, now(), false).encode_utf16().count() <= 127);
     }
+    #[test]
+    fn tooltip_leaves_out_extra_usage() {
+        let p = Pool {
+            key: "claude".into(),
+            windows: vec![
+                Window {
+                    name: "5-hour".into(),
+                    used: Some(40.0),
+                    ..Default::default()
+                },
+                Window {
+                    name: "extra usage".into(),
+                    used: Some(0.0),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let text = tooltip(&p, now(), false);
+        assert!(text.contains("60"));
+        assert!(!text.contains("100"));
+    }
 }

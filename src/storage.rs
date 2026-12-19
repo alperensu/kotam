@@ -19,6 +19,8 @@ pub struct Config {
     pub ozel: Vec<CustomConfig>,
     pub aralik_dk: u32,
     pub tepside: Vec<String>,
+    pub gorev_cubugu: bool,
+    pub gorev_cubugu_havuzlar: Vec<String>,
     pub bildirimler: bool,
     pub windows_ile_baslat: bool,
     #[serde(skip)]
@@ -49,7 +51,9 @@ impl Default for Config {
             meshy_aylik_kredi: None,
             ozel: Vec::new(),
             aralik_dk: 5,
-            tepside: model::KNOWN.iter().map(|s| (*s).into()).collect(),
+            tepside: Vec::new(),
+            gorev_cubugu: true,
+            gorev_cubugu_havuzlar: Vec::new(),
             bildirimler: true,
             windows_ile_baslat: false,
             warnings: Vec::new(),
@@ -80,7 +84,7 @@ enum Load {
     Hot,
 }
 impl Config {
-    fn select_initial_tray(&mut self, detected: &[String]) {
+    fn select_initial_widget(&mut self, detected: &[String]) {
         let mut keys = Vec::new();
         for key in model::KNOWN
             .into_iter()
@@ -90,13 +94,8 @@ impl Config {
                 keys.push(key.to_owned());
             }
         }
-        if keys.is_empty() {
-            // Nothing detected yet: keep the default priority so a tool installed
-            // later shows up; the tray meanwhile shows the empty-state icon.
-            keys = model::KNOWN.iter().map(|k| (*k).into()).collect();
-        }
         keys.truncate(3);
-        self.tepside = keys;
+        self.gorev_cubugu_havuzlar = keys;
     }
 }
 fn config_text(c: &Config) -> Result<String> {
@@ -107,7 +106,12 @@ dil = {}
 # Global refresh interval in minutes: 2, 5, 10 or 15.
 aralik_dk = {}
 
-# Pool keys shown in the system tray.
+# Show quotas directly in the Windows taskbar.
+gorev_cubugu = {}
+# Pool keys shown in the widget (empty selects detected pools automatically).
+gorev_cubugu_havuzlar = {}
+
+# Pool keys shown as separate icons in the system tray.
 tepside = {}
 
 # Enable quota notifications.
@@ -133,6 +137,8 @@ meshy_aylik_kredi = {}
 "#,
         toml::Value::String(c.dil.clone()),
         c.aralik_dk,
+        c.gorev_cubugu,
+        toml::Value::try_from(&c.gorev_cubugu_havuzlar)?,
         toml::Value::try_from(&c.tepside)?,
         c.bildirimler,
         c.windows_ile_baslat,
@@ -209,7 +215,7 @@ impl Storage {
     }
     fn load(&self, detect: impl FnOnce(&Config) -> Vec<String>, mode: Load) -> Result<Config> {
         let path = self.settings();
-        let exists = path.exists();
+        let exists = path.try_exists()?;
         let mut recovered = false;
         let mut c: Config = if exists {
             match self.read_config()? {
@@ -228,13 +234,13 @@ impl Storage {
                         warnings: vec!["settings_corrupt"],
                         ..Default::default()
                     };
-                    c.select_initial_tray(&detect(&c));
+                    c.select_initial_widget(&detect(&c));
                     c
                 }
             }
         } else {
             let mut c = Config::default();
-            c.select_initial_tray(&detect(&c));
+            c.select_initial_widget(&detect(&c));
             c
         };
         c.copilot_gh_kullanici = c.copilot_gh_kullanici.filter(|s| !s.is_empty());
@@ -256,7 +262,7 @@ impl Storage {
             .into_iter()
             .map(|(c, key)| (c.ad.clone(), key))
             .collect();
-        for key in &mut c.tepside {
+        for key in c.tepside.iter_mut().chain(&mut c.gorev_cubugu_havuzlar) {
             if !model::KNOWN.contains(&key.as_str())
                 && let Some((_, replacement)) = custom.iter().find(|(ad, _)| ad == key)
             {
@@ -265,6 +271,9 @@ impl Storage {
         }
         let mut seen = std::collections::HashSet::new();
         c.tepside.retain(|key| seen.insert(key.clone()));
+        seen.clear();
+        c.gorev_cubugu_havuzlar
+            .retain(|key| seen.insert(key.clone()));
         if c.ozel.iter().any(|custom| custom.ad.trim().is_empty()) {
             c.warnings.push("empty_custom");
             self.log("Boş özel sağlayıcı adı reddedildi");
@@ -613,7 +622,7 @@ mod tests {
         fs::write(store.settings(), vec![b'#'; CONFIG_LIMIT as usize + 1]).unwrap();
         let c = store.load_config_with(|_| vec!["copilot".into()]).unwrap();
         assert!(c.warnings.contains(&"settings_corrupt"));
-        assert_eq!(c.tepside, ["copilot"]);
+        assert_eq!(c.gorev_cubugu_havuzlar, ["copilot"]);
         assert_eq!(
             fs::read_dir(&store.dir)
                 .unwrap()
@@ -632,7 +641,23 @@ mod tests {
         let c = store
             .load_config_with(|_| detected.iter().map(|k| (*k).into()).collect())
             .unwrap();
-        assert_eq!(c.tepside, ["claude", "codex", "antigravity"]);
+        assert_eq!(c.gorev_cubugu_havuzlar, ["claude", "codex", "antigravity"]);
+        fs::remove_dir_all(store.dir).unwrap();
+    }
+    #[test]
+    fn temporarily_locked_settings_are_readable_after_unlock() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let store = temp_store("locked-settings");
+        store.save_config(&Config::default()).unwrap();
+        let guard = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(store.settings())
+            .unwrap();
+        let error = store.reload_config().unwrap_err();
+        assert!(error.downcast_ref::<InvalidConfig>().is_none());
+        drop(guard);
+        assert!(store.reload_config().unwrap().gorev_cubugu);
         fs::remove_dir_all(store.dir).unwrap();
     }
     #[test]
@@ -778,12 +803,14 @@ mod tests {
                 detected(&["Demo", "meshy", "copilot", "codex", "claude", "antigravity"])
             })
             .unwrap();
-        assert_eq!(c.tepside, ["claude", "codex", "antigravity"]);
+        assert_eq!(c.gorev_cubugu_havuzlar, ["claude", "codex", "antigravity"]);
         let original = fs::read_to_string(store.settings()).unwrap();
         let mut c2 = store
             .load_config_with(|_| panic!("Existing settings must not trigger initial detection"))
             .unwrap();
         assert_eq!(c2.tepside, c.tepside);
+        assert!(c2.tepside.is_empty() && c2.gorev_cubugu);
+        assert_eq!(c2.gorev_cubugu_havuzlar, c.gorev_cubugu_havuzlar);
         assert!(c2.copilot_gh_kullanici.is_none());
         assert!(c2.codex_hesap.is_none());
         assert!(c2.meshy_aylik_kredi.is_none());
@@ -816,12 +843,12 @@ mod tests {
             Some("example-user")
         );
         assert_eq!(restored.ozel[0].komut, c2.ozel[0].komut);
-        c.select_initial_tray(&detected(&["Demo", "meshy", "copilot", "Other"]));
-        assert_eq!(c.tepside, ["copilot", "meshy", "Demo"]);
-        c.select_initial_tray(&detected(&["Demo"]));
-        assert_eq!(c.tepside, ["Demo"]);
-        c.select_initial_tray(&[]);
-        assert_eq!(c.tepside, ["claude", "codex", "antigravity"]);
+        c.select_initial_widget(&detected(&["Demo", "meshy", "copilot", "Other"]));
+        assert_eq!(c.gorev_cubugu_havuzlar, ["copilot", "meshy", "Demo"]);
+        c.select_initial_widget(&detected(&["Demo"]));
+        assert_eq!(c.gorev_cubugu_havuzlar, ["Demo"]);
+        c.select_initial_widget(&[]);
+        assert!(c.gorev_cubugu_havuzlar.is_empty());
         fs::remove_file(store.settings()).unwrap();
         fs::remove_dir(store.dir).unwrap();
     }

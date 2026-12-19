@@ -10,6 +10,22 @@ Kotam, yapay zeka aboneliklerinin kalan limitlerini, sıfırlanma zamanlarını 
 
 Ekran görüntülerindeki ölçümler ve geçmiş tamamen sahte örnek verilerdir. [İngilizce panel görüntüsü](docs/panel-en.png).
 
+## Görev çubuğu göstergesi (Taskbar widget)
+
+Gösterge, birincil Windows 11 görev çubuğunda bildirim alanının hemen solunda görünür. Seçili her aboneliğin sağlayıcı renginde noktası, en dar geçerli kotanın kalanını gösteren halkası ve yüzde ya da kredi bakiyesi bulunur. Üzerine gelince sıfırlanma süreleri görünür; sol tık ayrıntı panelini açıp kapatır, sağ tık tepsi menüsünü açar. DPI ve sistem temasına uyum sağlar; yer daraldığında yalnız halkalar görünür.
+
+![Kotam görev çubuğu göstergesi (sahte örnek veri)](docs/taskbar.png)
+
+Kotam menüsünden göstergeyi açıp kapatabilir ve abonelikleri seçebilirsiniz. Varsayılan olarak algılanan en fazla üç abonelik seçilir. Gösterge oluşturulamazsa kota simgeleri tepside gösterilir. Kotam logosu menüye ve çıkış komutuna erişim sağlar.
+
+Görev çubuğuna bağlanmadan sahte JSON verisinden tanı görseli oluşturmak için:
+
+```powershell
+./kotam.exe --gosterge-png ./taskbar.png --ornek tests/ornekler/gosterge.json --dil tr
+```
+
+Komut 1x ve @1.5x PNG dosyalarını yazar. Açık tema için `--acik` ekleyin.
+
 ## Desteklenen sağlayıcılar
 
 | Sağlayıcı | Algılama ve veri kaynağı | En kısa yenileme |
@@ -52,7 +68,9 @@ Ayar dosyası özel sağlayıcılar aracılığıyla komut çalıştırabilir. A
 | --- | --- |
 | `dil` | `"otomatik"` (Windows arayüz dili), `"tr"` veya `"en"`. |
 | `aralik_dk` | Genel yenileme aralığı, dakika: 2, 5, 10 veya 15 (varsayılan 5). Elle yenilemede de sağlayıcı alt sınırları geçerlidir. |
-| `tepside` | Tepside gösterilen havuz anahtarları. İlk açılışta algılanan sağlayıcılardan en fazla üçü şu sırayla seçilir: `claude`, `codex`, `antigravity`, `copilot`, `meshy`, ardından özel komutlar. Algılanmayan sağlayıcılar menüde pasiftir. |
+| `gorev_cubugu` | Gömülü görev çubuğu göstergesi (varsayılan true). |
+| `gorev_cubugu_havuzlar` | Göstergede gösterilen havuzlar. Varsayılan algılanan en fazla üç sağlayıcı: `claude`, `codex`, `antigravity`, `copilot`, `meshy`, ardından özel komutlar. Boş liste algılanan havuzlardan otomatik seçim yapar. |
+| `tepside` | Tepside ayrı simge gösterilecek havuzlar (varsayılan boş liste). Önceden seçilmiş havuzlar korunur. |
 | `bildirimler` | Limit bildirimlerini etkinleştirir (varsayılan true). |
 | `windows_ile_baslat` | Windows ile başlatma; tepsi menüsünden yönetilir. |
 | `copilot_gh_kullanici` | İsteğe bağlı GitHub CLI hesabı. Boşsa etkin hesap. |

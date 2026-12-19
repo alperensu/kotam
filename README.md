@@ -10,6 +10,22 @@ Kotam is a lightweight Windows 11 tray application showing remaining AI subscrip
 
 Screenshots contain synthetic example data. [Turkish panel screenshot](docs/panel.png).
 
+## Taskbar widget
+
+The widget appears directly beside the notification area of the primary Windows 11 taskbar. Each selected subscription has a provider-colored dot, a ring showing the lowest valid remaining quota, and a percentage (or a credit balance). Hover for reset times, left-click to toggle the details panel, and right-click for the same menu as the tray icon. The widget follows DPI and system theme, and uses rings alone when space is limited.
+
+![Kotam taskbar widget (synthetic example data)](docs/taskbar.png)
+
+Enable or disable the widget and select subscriptions from the Kotam menu. The default is up to three detected subscriptions. If the taskbar widget cannot be created, quota icons appear in the tray. One Kotam logo icon provides access to the menu and Exit.
+
+To render the widget from synthetic JSON without connecting to the taskbar:
+
+```powershell
+./kotam.exe --gosterge-png ./taskbar.png --ornek tests/ornekler/gosterge.json --dil en
+```
+
+This writes 1x and @1.5x PNG files. Add `--acik` for the light theme.
+
 ## Supported providers
 
 | Provider | Detection and data source | Minimum refresh |
@@ -52,7 +68,9 @@ The settings file can execute commands through custom providers. Child processes
 | --- | --- |
 | `dil` | `"otomatik"` (Windows UI language), `"tr"`, or `"en"`. |
 | `aralik_dk` | Global refresh interval in minutes: 2, 5, 10 or 15 (default 5). Provider minimums also apply to manual refresh. |
-| `tepside` | Array of pool keys shown in the tray. On first launch, up to three detected providers are selected in this order: `claude`, `codex`, `antigravity`, `copilot`, `meshy`, then custom commands. Undetected providers are disabled in the menu. |
+| `gorev_cubugu` | Enable the embedded taskbar widget (default true). |
+| `gorev_cubugu_havuzlar` | Pool keys shown in the widget. Default: up to three detected providers in order `claude`, `codex`, `antigravity`, `copilot`, `meshy`, then custom commands. An empty list automatically selects detected pools. |
+| `tepside` | Separate tray icons (empty by default). Existing selections are preserved. |
 | `bildirimler` | Enable quota notifications (default true). |
 | `windows_ile_baslat` | Start with Windows; managed via the tray menu. |
 | `copilot_gh_kullanici` | Optional GitHub CLI account name. Empty uses the active account. |

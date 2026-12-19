@@ -106,7 +106,7 @@ components:
 | `ok` / `warn` / `bad` | `#59d499` / `#ffc533` / `#ff6161` | Kalan ≥ %50 / %20–50 / < %20; çubuk dolgusu ve tepsi rakamı |
 | `unknown` | `#55575a` | Bayat, süresi geçmiş, ölçülemeyen değer: dolgu yok, "bilinmiyor" |
 | `tick` | `#f2f2f3` | Zaman işareti (opaklık %70) |
-| `claude` `codex` `gemini` `copilot` `meshy` | bkz. YAML | Yalnız havuz başlığının önündeki 8 px nokta ve tepsi simgesindeki köşe noktası; başka yerde kullanılmaz |
+| `claude` `codex` `gemini` `copilot` `meshy` | bkz. YAML | Havuz başlığının önündeki 8 px nokta, tepsi simgesindeki köşe noktası ve görev çubuğu halkasındaki 6 px nokta |
 
 ## Typography
 
@@ -142,6 +142,14 @@ Segoe UI Türkçe ğ ş İ ı karakterlerini çizer. Dosyalar: `C:\Windows\Fonts
 - **Uyarı satırı:** `warn` renginde küçük metin, ikon yok.
 - **Alt bilgi:** "Güncellendi 23:41 · Yenile" (`button-ghost`), ölçülemeyen abonelikler için tek satır not.
 
+### Görev çubuğu göstergesi
+
+- Birincil görev çubuğunda, saat ve diğer üçüncü taraf göstergelerinin solunda şeffaf katmanlı pencere. Her seçili havuz için 18 px halka, 2.5 px yuvarlak uçlu çizgi ve ortada sağlayıcı token'ından 6 px nokta; öğeler arası 12 px, halka ile 12 px Segoe UI Variable Text (400, tablo rakamları) arasında 6 px.
+- İz, tema metin renginin %22'si; yay 12 yönünden saat yönünde en dar geçerli pencerenin kalan oranını `ok`, `warn`, `bad` eşikleriyle gösterir. Bilinmeyende kesikli iz ve "?"; sınırsızda tam yay; yüzdesiz kredide tam iz ve kredi sayısı. Türkçe "%54", İngilizce "54%".
+- Koyu sistem temasında metin #ffffff, açık temada #1a1a1a. Üzerine gelince 4 px yuvarlak vurgu (koyuda beyaz %8, açıkta siyah %6) ve havuzun tüm pencerelerini anlatan ipucu.
+- Yeni ölçümde metin hedef değeri hemen gösterir; halka 450 ms `cubic-bezier(0.22,1,0.36,1)` ile kalan orana gider. Sol tık ayrıntı panelini göstergeye hizalar, sağ tık tepsi menüsünü açar. Yer daraldığında yalnız halkalar görünür; daha da daralırsa gösterge gizlenir.
+- Tüm ölçüler DPI ile ölçeklenir. Katmanlı pencere için alfa önceden çarpılır ve gri tonlu kenar yumuşatma kullanılır.
+
 ## Do's and Don'ts
 
 - Do: bilinmeyen değeri gri ve "bilinmiyor" göster; asla %0 veya %100 gibi çizme.
@@ -151,7 +159,7 @@ Segoe UI Türkçe ğ ş İ ı karakterlerini çizer. Dosyalar: `C:\Windows\Fonts
 - Don't: ünlem işareti, emoji, "Hoş geldin", rozet.
 - Don't: Elevation tablosu dışında gölge; her bloğa farklı renk zemin.
 - Don't: aynı genişlikte üç kutuyu yan yana dizmek; bloklar alt alta.
-- Hareket: yalnız panel açılışında 200 ms opaklık; başka animasyon yok.
+- Hareket: panel açılışında 200 ms opaklık ve görev çubuğu halkasında 450 ms kota geçişi.
 
 ## Referanslar
 

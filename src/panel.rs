@@ -106,7 +106,7 @@ pub fn register() -> Result<()> {
         Ok(())
     }
 }
-struct Surface {
+pub(crate) struct Surface {
     dc: HDC,
     bmp: HBITMAP,
     old: HGDIOBJ,
@@ -115,7 +115,7 @@ struct Surface {
     h: u32,
 }
 impl Surface {
-    fn new(w: u32, h: u32) -> Result<Self> {
+    pub(crate) fn new(w: u32, h: u32) -> Result<Self> {
         unsafe {
             let dc = CreateCompatibleDC(None);
             if dc.is_invalid() {
@@ -152,7 +152,7 @@ impl Surface {
             })
         }
     }
-    fn copy(&mut self, image: &Pixmap) {
+    pub(crate) fn copy(&mut self, image: &Pixmap) {
         let dst =
             unsafe { std::slice::from_raw_parts_mut(self.bits, (self.w * self.h * 4) as usize) };
         for (d, s) in dst
@@ -164,7 +164,7 @@ impl Surface {
             d.copy_from_slice(&[s[2], s[1], s[0], s[3]]);
         }
     }
-    fn present(&self, hwnd: HWND, pos: POINT, alpha: u8) -> Result<()> {
+    pub(crate) fn present(&self, hwnd: HWND, pos: Option<POINT>, alpha: u8) -> Result<()> {
         let size = SIZE {
             cx: self.w as i32,
             cy: self.h as i32,
@@ -180,7 +180,7 @@ impl Surface {
             UpdateLayeredWindow(
                 hwnd,
                 None,
-                Some(&pos),
+                pos.as_ref().map(std::ptr::from_ref),
                 Some(&size),
                 Some(self.dc),
                 Some(&src),
@@ -326,7 +326,7 @@ impl Panel {
         let alpha = self.alpha();
         let surface = self.surface.as_mut().unwrap();
         surface.copy(&frame.image);
-        surface.present(self.hwnd, self.pos, alpha)?;
+        surface.present(self.hwnd, Some(self.pos), alpha)?;
         Ok(())
     }
     pub fn show(&mut self) {
@@ -343,7 +343,7 @@ impl Panel {
     pub fn fade(&self) {
         let alpha = self.alpha();
         if let Some(s) = &self.surface {
-            let _ = s.present(self.hwnd, self.pos, alpha);
+            let _ = s.present(self.hwnd, Some(self.pos), alpha);
         }
         if alpha == 255 {
             unsafe {

@@ -17,7 +17,7 @@ const WARN: Rgb = [255, 197, 51];
 const BAD: Rgb = [255, 97, 97];
 const UNKNOWN: Rgb = [85, 87, 90];
 
-fn provider(key: &str) -> Rgb {
+pub(crate) fn provider(key: &str) -> Rgb {
     match key {
         "claude" => [217, 119, 87],
         "codex" => [232, 232, 232],
@@ -27,7 +27,7 @@ fn provider(key: &str) -> Rgb {
         _ => UNKNOWN,
     }
 }
-fn status(left: Option<f64>) -> Rgb {
+pub(crate) fn status(left: Option<f64>) -> Rgb {
     match left {
         Some(v) if v >= 50.0 => OK,
         Some(v) if v >= 20.0 => WARN,
@@ -85,14 +85,22 @@ impl Fonts {
             &self.regular
         }
     }
-    fn width(&mut self, s: &str, px: f32, weight: f32) -> f32 {
+    pub(crate) fn width(&mut self, s: &str, px: f32, weight: f32) -> f32 {
         let font = self.font(weight, px);
         let scaled = font.as_scaled(font.pt_to_px_scale(px * 0.75).unwrap_or(px.into()));
         s.chars()
             .map(|c| scaled.h_advance(font.glyph_id(if c.is_ascii_digit() { '0' } else { c })))
             .sum()
     }
-    fn draw(&mut self, pm: &mut Pixmap, s: &str, pos: (f32, f32), px: f32, weight: f32, rgb: Rgb) {
+    pub(crate) fn draw(
+        &mut self,
+        pm: &mut Pixmap,
+        s: &str,
+        pos: (f32, f32),
+        px: f32,
+        weight: f32,
+        rgb: Rgb,
+    ) {
         let font = self.font(weight, px);
         let scale = font.pt_to_px_scale(px * 0.75).unwrap_or(px.into());
         let scaled = font.as_scaled(scale);
@@ -130,13 +138,13 @@ impl Fonts {
         }
     }
 }
-fn paint(rgb: Rgb, alpha: u8) -> Paint<'static> {
+pub(crate) fn paint(rgb: Rgb, alpha: u8) -> Paint<'static> {
     let mut p = Paint::default();
     p.set_color_rgba8(rgb[0], rgb[1], rgb[2], alpha);
     p.anti_alias = true;
     p
 }
-fn rounded_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+pub(crate) fn rounded_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
     if w <= 0.0 || h <= 0.0 {
         return None;
     }

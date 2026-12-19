@@ -106,7 +106,13 @@ pub fn t(key: &str) -> &'static str {
         ),
         "open" => ("Ayrıntıları aç", "Open details"),
         "refresh_now" => ("Şimdi yenile", "Refresh now"),
-        "tray" => ("Tepside gösterilenler", "Shown in tray"),
+        "tray" => ("Tepside ayrı simge göster", "Separate tray icons"),
+        "widget" => ("Görev çubuğu göstergesi", "Taskbar widget"),
+        "widget_pools" => ("Göstergede gösterilenler", "Shown in widget"),
+        "widget_fallback" => (
+            "Görev çubuğu göstergesi açılamadı; kota simgeleri tepside gösteriliyor.",
+            "Taskbar widget unavailable; quota icons are shown in the tray.",
+        ),
         "interval" => ("Yenileme aralığı", "Refresh interval"),
         "notices" => ("Uyarı bildirimleri", "Quota notifications"),
         "autostart" => ("Windows açılınca başlat", "Start with Windows"),
@@ -401,7 +407,9 @@ pub fn tooltip(pool: &Pool, now: Time, initial: bool) -> String {
     } else if pool.windows.is_empty() {
         s.push_str(&format!(" · {}", t("unknown")));
     }
-    for w in &pool.windows {
+    // Claude's "extra usage" is a pay-as-you-go balance, not a quota window;
+    // the panel shows it, the one-line tooltip leaves it out.
+    for w in pool.windows.iter().filter(|w| !w.extra()) {
         if initial {
             break;
         }

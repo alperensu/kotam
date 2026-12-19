@@ -143,6 +143,7 @@ struct CachedFile {
     len: u64,
     // End of the last complete line; an appended region is scanned from here.
     complete_to: u64,
+    boundary: u64,
     best: Measurement,
 }
 #[derive(Default)]
@@ -239,6 +240,17 @@ fn scan_range(
     }
     (done || offset == start).then_some(complete_to)
 }
+fn boundary(file: &mut fs::File, end: u64) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let start = end.saturating_sub(64);
+    let mut bytes = [0; 64];
+    let tail = &mut bytes[..(end - start) as usize];
+    file.seek(SeekFrom::Start(start)).ok()?;
+    file.read_exact(tail).ok()?;
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    tail.hash(&mut hash);
+    Some(hash.finish())
+}
 fn scan_sessions(root: &Path, now: Time, cache: &mut SessionCache) -> Pool {
     let started = Instant::now();
     let timed_out = || started.elapsed() > Duration::from_secs(20);
@@ -285,6 +297,7 @@ fn scan_sessions(root: &Path, now: Time, cache: &mut SessionCache) -> Pool {
         let saved = cache
             .files
             .get(&path)
+            .filter(|c| boundary(&mut file, c.complete_to) == Some(c.boundary))
             .map(|c| (c.mtime, c.len, c.complete_to, c.best.clone()));
         let mut found = None;
         // End of the last complete line when the cache entry must be (re)written.
@@ -304,13 +317,16 @@ fn scan_sessions(root: &Path, now: Time, cache: &mut SessionCache) -> Pool {
                 update = scan_range(&mut file, 0, len, &mut found, &timed_out);
             }
         }
-        if let (Some(complete_to), Some(mtime)) = (update, mtime) {
+        if let (Some(complete_to), Some(mtime)) = (update, mtime)
+            && let Some(boundary) = boundary(&mut file, complete_to)
+        {
             cache.files.insert(
                 path,
                 CachedFile {
                     mtime,
                     len,
                     complete_to,
+                    boundary,
                     best: found.clone(),
                 },
             );
@@ -421,9 +437,8 @@ mod tests {
         let mut cache = SessionCache::default();
         assert_eq!(used(&root, &mut cache), Some(20.0));
         assert_eq!(cache.files[&path].complete_to, first.len() as u64);
-        // Destroy the already scanned prefix: a grown file must not be read again from the start.
-        let mut bytes = vec![b'x'; first.len() - 1];
-        bytes.push(b'\n');
+        // An unchanged committed boundary permits incremental reading.
+        let mut bytes = first.into_bytes();
         bytes.extend_from_slice(b"{\"not an event\":true}\n");
         fs::write(&path, &bytes).unwrap();
         assert_eq!(used(&root, &mut cache), Some(20.0));
@@ -432,6 +447,14 @@ mod tests {
         bytes.push(b'\n');
         fs::write(&path, &bytes).unwrap();
         assert_eq!(used(&root, &mut cache), Some(30.0));
+        // A longer replacement with a different committed boundary invalidates the cache.
+        let replacement = format!(
+            "{}\n{}\n",
+            event("2026-12-19T19:41:00Z", 5),
+            "x".repeat(bytes.len())
+        );
+        fs::write(&path, replacement).unwrap();
+        assert_eq!(used(&root, &mut cache), Some(5.0));
         // A shrunk or rewritten file is scanned in full again.
         fs::write(&path, format!("{}\n", event("2026-12-19T19:41:00Z", 5))).unwrap();
         assert_eq!(used(&root, &mut cache), Some(5.0));

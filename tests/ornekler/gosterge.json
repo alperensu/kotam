@@ -1,0 +1,8 @@
+{
+  "_ornek_zamani": "2026-12-19T20:00:00Z",
+  "claude": {"windows": [{"name":"5-hour","used_percent":46,"resets_at":"2026-12-19T21:30:00Z"},{"name":"7-day","used_percent":51}]},
+  "codex": {"windows": [{"name":"5-hour","used_percent":83}]},
+  "antigravity": {"windows": [{"name":"Gemini 5-hour","used_percent":32}]},
+  "copilot": {"windows": [{"name":"premium (monthly)","used_percent":null}]},
+  "meshy": {"windows": [{"name":"credits used","remaining":439}]}
+}

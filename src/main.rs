@@ -2,11 +2,13 @@
 mod fetch;
 mod i18n;
 mod model;
+mod native_tray;
 mod panel;
 mod providers;
 mod render;
 mod storage;
 mod sys;
+mod widget;
 
 use anyhow::{Context, Result};
 use chrono::{Duration, Utc};
@@ -20,30 +22,21 @@ use std::{
     time::Instant,
 };
 use storage::{Config, History, InvalidConfig, Notices, Storage};
-use tray_icon::{
-    Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
-    menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu},
+use tray_icon::menu::{
+    CheckMenuItem, ContextMenu, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu,
 };
-use windows::{
-    Win32::{
-        Foundation::{HWND, LPARAM, POINT, WPARAM},
-        System::Threading::GetCurrentThreadId,
-        UI::{
-            HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
-            Shell::{
-                NIF_GUID, NIF_INFO, NIIF_INFO, NIM_MODIFY, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER,
-                Shell_NotifyIconGetRect, Shell_NotifyIconW,
-            },
-            WindowsAndMessaging::*,
-        },
+use windows::Win32::{
+    Foundation::{LPARAM, POINT, WPARAM},
+    System::Threading::GetCurrentThreadId,
+    UI::{
+        HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
+        WindowsAndMessaging::*,
     },
-    core::GUID,
 };
 
 const WAKE: u32 = WM_APP + 1;
 enum Event {
     Menu(MenuId),
-    Tray(POINT),
     Fetched(u64, Box<dyn providers::Provider>, Vec<Pool>),
 }
 fn send(tx: &Sender<Event>, thread: u32, event: Event) {
@@ -58,6 +51,9 @@ struct Menus {
     open: MenuItem,
     refresh: MenuItem,
     pool_menu: Submenu,
+    widget_enabled: CheckMenuItem,
+    widget_menu: Submenu,
+    widget_pools: BTreeMap<String, CheckMenuItem>,
     interval_menu: Submenu,
     language_menu: Submenu,
     languages: Vec<(&'static str, CheckMenuItem)>,
@@ -74,6 +70,8 @@ impl Menus {
         let open = MenuItem::new(i18n::t("open"), true, None);
         let refresh = MenuItem::new(i18n::t("refresh_now"), true, None);
         let pool_menu = Submenu::new(i18n::t("tray"), true);
+        let widget_enabled = CheckMenuItem::new(i18n::t("widget"), true, c.gorev_cubugu, None);
+        let widget_menu = Submenu::new(i18n::t("widget_pools"), true);
         let interval_menu = Submenu::new(i18n::t("interval"), true);
         let language_menu = Submenu::new(i18n::t("language"), true);
         let languages: Vec<_> = [
@@ -111,6 +109,8 @@ impl Menus {
         menu.append_items(&[
             &open,
             &refresh,
+            &widget_enabled,
+            &widget_menu,
             &pool_menu,
             &interval_menu,
             &language_menu,
@@ -125,6 +125,9 @@ impl Menus {
             open,
             refresh,
             pool_menu,
+            widget_enabled,
+            widget_menu,
+            widget_pools: BTreeMap::new(),
             interval_menu,
             language_menu,
             languages,
@@ -153,6 +156,14 @@ impl Menus {
             );
             self.pool_menu.append(&item)?;
             self.pools.insert(key.into(), item);
+            let item = CheckMenuItem::new(
+                model::pool_name(key),
+                true,
+                c.gorev_cubugu_havuzlar.iter().any(|k| k == key),
+                None,
+            );
+            self.widget_menu.append(&item)?;
+            self.widget_pools.insert(key.into(), item);
         }
         Ok(())
     }
@@ -170,6 +181,14 @@ impl Menus {
                 false
             }
         });
+        self.widget_pools.retain(|key, item| {
+            if keys.contains(key) {
+                true
+            } else {
+                let _ = self.widget_menu.remove(item);
+                false
+            }
+        });
         for p in pools {
             let _ = self.add_pool(&p.key, c);
         }
@@ -178,6 +197,9 @@ impl Menus {
         self.open.set_text(i18n::t("open"));
         self.refresh.set_text(i18n::t("refresh_now"));
         self.pool_menu.set_text(i18n::t("tray"));
+        self.widget_enabled.set_text(i18n::t("widget"));
+        self.widget_enabled.set_checked(c.gorev_cubugu);
+        self.widget_menu.set_text(i18n::t("widget_pools"));
         self.interval_menu.set_text(i18n::t("interval"));
         self.language_menu.set_text(i18n::t("language"));
         self.notices.set_text(i18n::t("notices"));
@@ -239,50 +261,6 @@ fn cursor() -> POINT {
     }
     p
 }
-// `tray-icon` does not expose the numeric id of an icon registered without a GUID;
-// it is found by asking the shell which id belongs to the icon's window.
-fn legacy_icon_id(hwnd: HWND) -> Option<u32> {
-    (1..=4096).find(|&id| {
-        let identifier = NOTIFYICONIDENTIFIER {
-            cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
-            hWnd: hwnd,
-            uID: id,
-            ..Default::default()
-        };
-        unsafe { Shell_NotifyIconGetRect(&identifier).is_ok() }
-    })
-}
-// Shows a tray balloon through `tray`; `guid_key` is set when the icon was
-// registered with the GUID of that key.
-fn balloon(tray: &TrayIcon, guid_key: Option<&str>, message: &str) -> bool {
-    let hwnd = sys::tray_hwnd(tray);
-    let mut n = NOTIFYICONDATAW {
-        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-        hWnd: hwnd,
-        uFlags: NIF_INFO,
-        dwInfoFlags: NIIF_INFO,
-        ..Default::default()
-    };
-    if let Some(id) = guid_key.and_then(guid) {
-        n.uFlags |= NIF_GUID;
-        n.guidItem = GUID::from_u128(id);
-    } else if let Some(id) = legacy_icon_id(hwnd) {
-        n.uID = id;
-    } else {
-        return false;
-    }
-    for (dst, src) in n.szInfoTitle.iter_mut().zip("Kotam".encode_utf16()) {
-        *dst = src;
-    }
-    for (dst, src) in n
-        .szInfo
-        .iter_mut()
-        .zip(model::truncate_utf16(message, 255).encode_utf16())
-    {
-        *dst = src;
-    }
-    unsafe { Shell_NotifyIconW(NIM_MODIFY, &n).as_bool() }
-}
 /// Configuration warnings that were not shown yet (a changed set shows only the new ones).
 fn pending_warnings(shown: &[&'static str], current: &[&'static str]) -> Vec<&'static str> {
     let mut pending = Vec::new();
@@ -294,7 +272,7 @@ fn pending_warnings(shown: &[&'static str], current: &[&'static str]) -> Vec<&'s
     pending
 }
 const ICON_GRACE: std::time::Duration = std::time::Duration::from_secs(120);
-const GUID_GRACE: std::time::Duration = std::time::Duration::from_secs(20);
+const GUID_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
 /// True when no tray icon has been installed for `ICON_GRACE`.
 fn icons_lost(since: &mut Option<Instant>, visible: bool, now: Instant) -> bool {
     if visible {
@@ -304,17 +282,23 @@ fn icons_lost(since: &mut Option<Instant>, visible: bool, now: Instant) -> bool 
         now.duration_since(*since.get_or_insert(now)) >= ICON_GRACE
     }
 }
+fn processed_config_error(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<InvalidConfig>().is_some()
+}
 struct App {
     store: Storage,
     config: Config,
     fonts: Fonts,
     menus: Menus,
-    icons: BTreeMap<String, TrayIcon>,
-    guid_icons: HashSet<String>,
-    // Icons whose GUID registration failed; they are created without a GUID.
-    no_guid: HashSet<String>,
-    // First time an icon was seen without a shell registration.
-    icon_pending: BTreeMap<String, Instant>,
+    icons: BTreeMap<String, native_tray::Tray>,
+    no_guid: BTreeMap<String, Instant>,
+    next_icon_id: u32,
+    widget: Option<widget::Widget>,
+    observer: widget::Observer,
+    widget_timer: usize,
+    fallback: bool,
+    fallback_notified: bool,
+    widget_hidden: bool,
     no_icon_since: Option<Instant>,
     failed: bool,
     shown_warnings: Vec<&'static str>,
@@ -350,7 +334,7 @@ fn tray_keys(config: &Config, snapshot: &Snapshot) -> Vec<String> {
         .filter(|key| snapshot.pools.iter().any(|p| &p.key == *key))
         .cloned()
         .collect();
-    if keys.is_empty() {
+    if config.gorev_cubugu || keys.is_empty() {
         keys.push("kotam".into());
     }
     keys
@@ -424,6 +408,114 @@ impl Source {
     }
 }
 impl App {
+    fn widget_update(&mut self, update_data: bool) {
+        let selected = widget::keys(&self.config, &self.snapshot);
+        let old_fallback = self.fallback;
+        self.fallback = false;
+        if !self.config.gorev_cubugu || selected.is_empty() {
+            self.widget = None;
+            self.widget_hidden = false;
+        } else {
+            if self.widget.as_ref().is_some_and(|w| !w.alive()) {
+                self.widget = None;
+            }
+            let created = self.widget.is_none();
+            if created {
+                self.widget = widget::Widget::new().ok();
+            }
+            let result = match self.widget.as_mut() {
+                Some(w) if created || update_data => {
+                    w.sync(&mut self.fonts, &self.snapshot, &selected, Utc::now())
+                }
+                Some(w) => w.reposition(&mut self.fonts, false),
+                None => Err(anyhow::anyhow!("Widget unavailable")),
+            };
+            match result {
+                Ok(visible) => {
+                    if !visible && !self.widget_hidden {
+                        self.store
+                            .log("Görev çubuğu göstergesi için yeterli yer yok");
+                    }
+                    self.widget_hidden = !visible;
+                }
+                Err(_) => {
+                    self.widget = None;
+                    self.fallback = true;
+                    if !old_fallback {
+                        self.store.log("Görev çubuğu göstergesi oluşturulamadı");
+                    }
+                }
+            }
+        }
+        self.animation_timer();
+    }
+    fn animation_timer(&mut self) {
+        let active = self.widget.as_ref().is_some_and(widget::Widget::active);
+        unsafe {
+            if active && self.widget_timer == 0 {
+                self.widget_timer = SetTimer(None, 0, 16, None);
+            } else if !active && self.widget_timer != 0 {
+                let _ = KillTimer(None, self.widget_timer);
+                self.widget_timer = 0;
+            }
+        }
+    }
+    fn animation_frame(&mut self) {
+        if let Some(w) = &mut self.widget
+            && w.draw(&mut self.fonts).is_err()
+        {
+            self.widget = None;
+            self.sync_icons();
+        }
+        self.animation_timer();
+    }
+    fn shell_event(&mut self, event: usize, value: isize) {
+        match event {
+            widget::RESTART => {
+                self.widget = None;
+                self.icons.clear();
+                self.no_guid.clear();
+                self.sync_icons();
+            }
+            widget::CHANGED => self.sync_icons(),
+            widget::LEFT => {
+                if let Some(w) = &mut self.widget {
+                    w.hide_tip();
+                    if let Some(r) = w.bounds() {
+                        self.toggle(
+                            POINT {
+                                x: (r.left + r.right) / 2,
+                                y: (r.top + r.bottom) / 2,
+                            },
+                            false,
+                        );
+                    }
+                }
+            }
+            widget::TRAY_LEFT => self.toggle(cursor(), false),
+            widget::RIGHT | widget::TRAY_RIGHT => {
+                if let Some(w) = &mut self.widget {
+                    w.hide_tip();
+                }
+                unsafe {
+                    let _ = SetForegroundWindow(self.observer.0);
+                    self.menus
+                        .menu
+                        .show_context_menu_for_hwnd(self.observer.0.0 as isize, None);
+                    let _ = PostMessageW(Some(self.observer.0), WM_NULL, WPARAM(0), LPARAM(0));
+                }
+            }
+            widget::MOVE | widget::LEAVE => {
+                if let Some(w) = &mut self.widget {
+                    let _ = w.hover(
+                        &mut self.fonts,
+                        (event == widget::MOVE).then_some(value as i16 as i32),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
     fn redraw(&mut self) {
         if let Some(p) = &mut self.panel
             && p.redraw(&mut self.fonts, &self.snapshot, &self.history, self.busy)
@@ -434,35 +526,31 @@ impl App {
         }
     }
     fn sync_icons(&mut self) {
-        let keys = tray_keys(&self.config, &self.snapshot);
-        self.icons.retain(|key, _| keys.contains(key));
-        self.guid_icons.retain(|key| self.icons.contains_key(key));
-        self.icon_pending
-            .retain(|key, _| self.icons.contains_key(key));
-        // An icon without a shell registration is kept: `tray-icon` registers it again
-        // on TaskbarCreated, and the next round checks again. Only a GUID registration
-        // that stays rejected is replaced by one without a GUID.
-        let mut rejected = Vec::new();
-        for (key, icon) in &self.icons {
-            if icon.rect().is_some() {
-                self.icon_pending.remove(key);
-            } else {
-                let since = *self
-                    .icon_pending
-                    .entry(key.clone())
-                    .or_insert_with(Instant::now);
-                if self.guid_icons.contains(key) && since.elapsed() >= GUID_GRACE {
-                    rejected.push(key.clone());
+        self.widget_update(true);
+        self.sync_tray();
+    }
+    fn sync_tray(&mut self) {
+        let selected = widget::keys(&self.config, &self.snapshot);
+        let mut keys = tray_keys(&self.config, &self.snapshot);
+        if self.fallback || (!self.config.gorev_cubugu && self.config.tepside.is_empty()) {
+            for key in &selected {
+                if !keys.contains(key) {
+                    keys.push(key.clone());
                 }
             }
         }
-        for key in rejected {
-            self.store
-                .log("GUID ile tepsi simgesi kaydedilemedi; GUID olmadan yeniden denenecek");
-            self.icons.remove(&key);
-            self.guid_icons.remove(&key);
-            self.icon_pending.remove(&key);
-            self.no_guid.insert(key);
+        keys.dedup();
+        self.icons.retain(|key, _| keys.contains(key));
+        self.no_guid.retain(|key, _| keys.contains(key));
+        for (key, item) in &self.menus.widget_pools {
+            let detected = self.snapshot.pools.iter().any(|p| &p.key == key);
+            item.set_enabled(detected && !(selected.len() == 1 && selected.contains(key)));
+            item.set_checked(selected.contains(key));
+            item.set_text(if detected {
+                model::pool_name(key).to_owned()
+            } else {
+                format!("{} · {}", model::pool_name(key), i18n::t("absent"))
+            });
         }
         for (key, item) in &self.menus.pools {
             let detected = self.snapshot.pools.iter().any(|p| &p.key == key);
@@ -474,6 +562,7 @@ impl App {
             });
         }
         let now = Utc::now();
+        let mut add_failed = false;
         for key in &keys {
             let empty = Pool {
                 key: key.clone(),
@@ -486,58 +575,94 @@ impl App {
                 .find(|p| p.key == *key)
                 .unwrap_or(&empty);
             let point = self.icons.get(key).and_then(|i| i.rect()).map(|r| POINT {
-                x: r.position.x as i32,
-                y: r.position.y as i32,
+                x: r.left,
+                y: r.top,
             });
             let size = sys::icon_size(point);
             let initial = !self.attempted;
             let pix = render::icon(&mut self.fonts, p, now, initial, size);
             let rgba = render::icon_rgba(&pix);
-            let Ok(icon) = Icon::from_rgba(rgba.clone(), size, size) else {
-                continue;
-            };
             let tip = if key == "kotam" {
                 "Kotam".into()
             } else {
                 i18n::tooltip(p, now, initial)
             };
-            if let Some(tray) = self.icons.get(key) {
-                let _ = tray.set_icon(Some(icon));
-                let _ = tray.set_tooltip(Some(tip));
-                continue;
+            let logo = key == "kotam";
+            let retry_guid = self
+                .no_guid
+                .get(key)
+                .is_none_or(|t| t.elapsed() >= GUID_RETRY);
+            if let Some(tray) = self.icons.get_mut(key) {
+                if tray.update(size, &rgba, logo, &tip).is_ok() {
+                    if !self.no_guid.contains_key(key) || !retry_guid {
+                        continue;
+                    }
+                } else {
+                    self.icons.remove(key);
+                }
             }
-            let builder = |icon: Icon| {
-                TrayIconBuilder::new()
-                    .with_menu(Box::new(self.menus.menu.clone()))
-                    .with_menu_on_left_click(false)
-                    .with_icon(icon)
-                    .with_tooltip(tip.clone())
-            };
-            if !self.no_guid.contains(key)
-                && let Some(id) = guid(key)
-            {
-                match builder(icon).with_guid(id).build() {
+            if retry_guid && let Some(id) = guid(key) {
+                self.next_icon_id += 1;
+                match native_tray::Tray::new(
+                    self.observer.0,
+                    self.next_icon_id,
+                    Some(id),
+                    size,
+                    &rgba,
+                    logo,
+                    &tip,
+                ) {
                     Ok(tray) => {
-                        self.guid_icons.insert(key.clone());
+                        self.no_guid.remove(key);
                         self.icons.insert(key.clone(), tray);
                         continue;
                     }
-                    Err(_) => self
-                        .store
-                        .log("GUID ile tepsi simgesi eklenemedi; GUID olmadan yeniden deneniyor"),
+                    Err(e) => {
+                        add_failed |= e.downcast_ref::<native_tray::AddFailed>().is_some();
+                        self.no_guid.insert(key.clone(), Instant::now());
+                        self.store.log(
+                            "GUID ile tepsi simgesi eklenemedi; GUID olmadan yeniden deneniyor",
+                        );
+                    }
                 }
             }
-            if let Ok(icon) = Icon::from_rgba(rgba, size, size) {
-                match builder(icon).build() {
-                    Ok(tray) => {
-                        self.icons.insert(key.clone(), tray);
-                    }
-                    Err(_) => self.store.log("Tepsi simgesi oluşturulamadı"),
+            if self
+                .icons
+                .get_mut(key)
+                .is_some_and(|tray| tray.update(size, &rgba, logo, &tip).is_ok())
+            {
+                continue;
+            }
+            self.icons.remove(key);
+            self.next_icon_id += 1;
+            match native_tray::Tray::new(
+                self.observer.0,
+                self.next_icon_id,
+                None,
+                size,
+                &rgba,
+                logo,
+                &tip,
+            ) {
+                Ok(tray) => {
+                    self.icons.insert(key.clone(), tray);
+                }
+                Err(e) => {
+                    add_failed |= e.downcast_ref::<native_tray::AddFailed>().is_some();
+                    self.store.log("Tepsi simgesi oluşturulamadı");
                 }
             }
         }
-        let visible = self.icons.values().any(|i| i.rect().is_some());
-        if icons_lost(&mut self.no_icon_since, visible, Instant::now()) {
+        if self.fallback && !self.fallback_notified && self.notify(i18n::t("widget_fallback")) {
+            self.fallback_notified = true;
+        }
+        let visible =
+            !self.icons.is_empty() || self.widget.as_ref().is_some_and(widget::Widget::visible);
+        if icons_lost(
+            &mut self.no_icon_since,
+            visible || !add_failed,
+            Instant::now(),
+        ) {
             self.store
                 .log("2 dakikadır hiçbir tepsi simgesi kurulamadı; uygulama kapanıyor");
             self.failed = true;
@@ -549,18 +674,7 @@ impl App {
     // Shows a balloon through a tray icon that the shell knows, preferring one
     // registered with its GUID. Returns false when nothing could be shown.
     fn notify(&self, message: &str) -> bool {
-        let icons = || self.icons.iter().filter(|(_, icon)| icon.rect().is_some());
-        let Some((key, tray)) = icons()
-            .find(|(key, _)| self.guid_icons.contains(*key))
-            .or_else(|| icons().next())
-        else {
-            return false;
-        };
-        balloon(
-            tray,
-            self.guid_icons.contains(key).then_some(key.as_str()),
-            message,
-        )
+        self.icons.values().any(|tray| tray.balloon(message))
     }
     // Warnings are shown once per change of the warning set; one that could not be
     // shown yet (no tray icon) is retried later.
@@ -633,8 +747,8 @@ impl App {
             Err(e) => {
                 // Keep the last valid settings; the file is left as the user wrote it
                 // and this version of it is reported only once.
-                self.config_modified = modified;
-                if e.downcast_ref::<InvalidConfig>().is_some() {
+                if processed_config_error(&e) {
+                    self.config_modified = modified;
                     self.store
                         .log("Ayarlar okunamadı; son geçerli ayarlar kullanılıyor");
                     self.notify(i18n::t("settings_reload_failed"));
@@ -843,12 +957,13 @@ impl App {
         match code {
             panel::CLOSE if p.hwnd.0 as isize == value => {
                 let pt = cursor();
-                if self.icons.values().filter_map(TrayIcon::rect).any(|r| {
-                    pt.x as f64 >= r.position.x
-                        && pt.x as f64 <= r.position.x + r.size.width as f64
-                        && pt.y as f64 >= r.position.y
-                        && pt.y as f64 <= r.position.y + r.size.height as f64
-                }) {
+                if self
+                    .icons
+                    .values()
+                    .filter_map(native_tray::Tray::rect)
+                    .chain(self.widget.as_ref().and_then(widget::Widget::bounds))
+                    .any(|r| pt.x >= r.left && pt.x <= r.right && pt.y >= r.top && pt.y <= r.bottom)
+                {
                     self.closed_on_tray = Some(Instant::now());
                 }
                 self.panel = None;
@@ -886,6 +1001,7 @@ impl App {
             return true;
         }
         let previous_autostart = sys::autostart_enabled();
+        let selected = widget::keys(&self.config, &self.snapshot);
         let result = self.store.change_config(|c| {
             if id == *self.menus.notices.id() {
                 c.bildirimler = self.menus.notices.is_checked();
@@ -896,6 +1012,22 @@ impl App {
                 } else {
                     self.store.log("Windows başlangıç kaydı değiştirilemedi");
                 }
+            } else if id == *self.menus.widget_enabled.id() {
+                c.gorev_cubugu = self.menus.widget_enabled.is_checked();
+            } else if let Some((key, item)) =
+                self.menus.widget_pools.iter().find(|(_, i)| id == *i.id())
+            {
+                let mut keys = if c.gorev_cubugu_havuzlar.is_empty() {
+                    selected.clone()
+                } else {
+                    c.gorev_cubugu_havuzlar.clone()
+                };
+                if item.is_checked() && !keys.contains(key) {
+                    keys.push(key.clone());
+                } else if !item.is_checked() && selected.len() > 1 {
+                    keys.retain(|k| k != key);
+                }
+                c.gorev_cubugu_havuzlar = keys;
             } else if let Some((key, item)) = self.menus.pools.iter().find(|(_, i)| id == *i.id()) {
                 if item.is_checked() {
                     if !c.tepside.contains(key) {
@@ -928,6 +1060,7 @@ impl App {
                 }
                 self.store.log("Ayarlar kaydedilemedi");
                 self.menus.sync(&self.config);
+                self.sync_tray();
             }
         }
         if !self.config.bildirimler {
@@ -994,34 +1127,21 @@ fn run() -> Result<()> {
     MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| {
         send(&mt, thread, Event::Menu(e.id))
     })));
-    let tt = tx.clone();
-    TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
-        if let TrayIconEvent::Click {
-            button: MouseButton::Left,
-            button_state: MouseButtonState::Up,
-            position,
-            ..
-        } = e
-        {
-            send(
-                &tt,
-                thread,
-                Event::Tray(POINT {
-                    x: position.x as i32,
-                    y: position.y as i32,
-                }),
-            );
-        }
-    }));
+    let observer = widget::Observer::new()?;
     let mut app = App {
         store,
         config,
         fonts,
         menus,
         icons: BTreeMap::new(),
-        guid_icons: HashSet::new(),
-        no_guid: HashSet::new(),
-        icon_pending: BTreeMap::new(),
+        no_guid: BTreeMap::new(),
+        next_icon_id: 0,
+        widget: None,
+        observer,
+        widget_timer: 0,
+        fallback: false,
+        fallback_notified: false,
+        widget_hidden: false,
         no_icon_since: None,
         failed: false,
         shown_warnings: Vec::new(),
@@ -1046,6 +1166,7 @@ fn run() -> Result<()> {
     app.notify_config();
     let heartbeat = unsafe { SetTimer(None, 0, 1000, None) };
     let minute = unsafe { SetTimer(None, 0, 60_000, None) };
+    let position_timer = unsafe { SetTimer(None, 0, 2000, None) };
     'messages: loop {
         let r = unsafe { GetMessageW(&mut msg, None, 0, 0) };
         if r.0 <= 0 {
@@ -1060,13 +1181,27 @@ fn run() -> Result<()> {
                         break 'messages;
                     }
                 }
-                Event::Tray(p) => app.toggle(p, false),
                 Event::Fetched(id, provider, pools) => app.fetched(id, provider, pools),
             }
         }
         match msg.message {
             WAKE if msg.hwnd.is_invalid() => {}
             WM_TIMER if msg.hwnd.is_invalid() && msg.wParam.0 == heartbeat => app.expire_fetches(),
+            WM_TIMER if msg.hwnd.is_invalid() && msg.wParam.0 == position_timer => {
+                let fallback = app.fallback;
+                app.widget_update(false);
+                if fallback != app.fallback
+                    || app.icons.is_empty()
+                    || app.no_guid.values().any(|t| t.elapsed() >= GUID_RETRY)
+                    || (app.fallback && !app.fallback_notified)
+                {
+                    app.sync_tray();
+                }
+            }
+            WM_TIMER if msg.hwnd.is_invalid() && msg.wParam.0 == app.widget_timer => {
+                app.animation_frame()
+            }
+            widget::EVENT if msg.hwnd.is_invalid() => app.shell_event(msg.wParam.0, msg.lParam.0),
             panel::PANEL_EVENT if msg.hwnd.is_invalid() => {
                 app.panel_event(msg.wParam.0, msg.lParam.0)
             }
@@ -1084,6 +1219,10 @@ fn run() -> Result<()> {
     unsafe {
         let _ = KillTimer(None, heartbeat);
         let _ = KillTimer(None, minute);
+        let _ = KillTimer(None, position_timer);
+        if app.widget_timer != 0 {
+            let _ = KillTimer(None, app.widget_timer);
+        }
         let _ = KillTimer(None, app.refresh_timer);
         if app.notice_timer != 0 {
             let _ = KillTimer(None, app.notice_timer);
@@ -1183,11 +1322,15 @@ fn debug(args: &[std::ffi::OsString]) -> Result<bool> {
         live_png(args)?;
         return Ok(true);
     }
-    if !["--panel-png", "--simge-png"].contains(&mode) {
+    if !["--panel-png", "--simge-png", "--gosterge-png"].contains(&mode) {
         return Ok(false);
     }
+    let light = mode == "--gosterge-png" && args.last().is_some_and(|a| a == "--acik");
+    let args = if light { &args[..args.len() - 1] } else { args };
     anyhow::ensure!(
-        (args.len() == 4 || (args.len() == 6 && args[4] == "--dil")) && args[2] == "--ornek",
+        (args.len() == 4
+            || (args.len() == 6 && args[4] == "--dil" && (args[5] == "tr" || args[5] == "en")))
+            && args[2] == "--ornek",
         "Kullanım: --panel-png <yol> --ornek <json> veya --simge-png <klasör> --ornek <json>"
     );
     i18n::install(args.get(5).and_then(|s| s.to_str()).unwrap_or("tr"));
@@ -1208,7 +1351,9 @@ fn debug(args: &[std::ffi::OsString]) -> Result<bool> {
     snapshot.pools.retain(|p| value[&p.key].is_object());
     let path = PathBuf::from(&args[1]);
     let mut fonts = Fonts::load()?;
-    if mode == "--panel-png" {
+    if mode == "--gosterge-png" {
+        widget::png(&mut fonts, &snapshot, now, &path, light)?;
+    } else if mode == "--panel-png" {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
@@ -1253,6 +1398,13 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn transient_config_error_is_retried() {
+        assert!(processed_config_error(&InvalidConfig.into()));
+        assert!(!processed_config_error(
+            &std::io::Error::new(std::io::ErrorKind::PermissionDenied, "locked").into()
+        ));
+    }
     #[test]
     fn release_workflow_separates_build_and_publish_permissions() {
         let workflow = include_str!("../.github/workflows/release.yml").replace("\r\n", "\n");

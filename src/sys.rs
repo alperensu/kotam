@@ -3,7 +3,7 @@ use std::{os::windows::ffi::OsStrExt, path::Path};
 use windows::{
     Win32::{
         Foundation::{
-            CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, HWND, POINT,
+            CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, POINT,
         },
         Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint},
         System::{Registry::*, Threading::CreateMutexW},
@@ -155,9 +155,6 @@ pub fn icon_size(point: Option<POINT>) -> u32 {
         };
         px.clamp(16, 64) as u32
     }
-}
-pub fn tray_hwnd(icon: &tray_icon::TrayIcon) -> HWND {
-    HWND(icon.window_handle())
 }
 #[cfg(test)]
 mod tests {
