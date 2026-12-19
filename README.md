@@ -8,13 +8,17 @@ Kotam is a lightweight Windows 11 tray application showing remaining AI subscrip
 
 ![Kotam tray icons](docs/icons.png)
 
-Screenshots contain synthetic example data. [Turkish panel screenshot](docs/panel.png).
+[Light tray icons](docs/icons-light.png).
+
+Screenshots contain synthetic example data. The panel previews use the solid fallback background. On supported Windows 11 systems, the live panel uses the system acrylic backdrop. [Light panel](docs/panel-en-light.png) · [Turkish panel](docs/panel.png).
 
 ## Taskbar widget
 
 The widget appears directly beside the notification area of the primary Windows 11 taskbar. Each selected subscription has a provider-colored dot, a ring showing the lowest valid remaining quota, and a percentage (or a credit balance). Hover for reset times, left-click to toggle the details panel, and right-click for the same menu as the tray icon. The widget follows DPI and system theme, and uses rings alone when space is limited.
 
 ![Kotam taskbar widget (synthetic example data)](docs/taskbar.png)
+
+[Light taskbar widget](docs/taskbar-light.png).
 
 Enable or disable the widget and select subscriptions from the Kotam menu. The default is up to three detected subscriptions. If the taskbar widget cannot be created, quota icons appear in the tray. One Kotam logo icon provides access to the menu and Exit. The widget supports the primary monitor only. When many applications are open, it may switch to compact rings or hide to leave room for taskbar buttons. Set `gorev_cubugu = false` to disable it. Existing users can clear `tepside = []` to avoid duplicate quota icons while the widget is enabled.
 
@@ -24,7 +28,7 @@ To render the widget from synthetic JSON without connecting to the taskbar:
 ./kotam.exe --gosterge-png ./taskbar.png --ornek tests/ornekler/gosterge.json --dil en
 ```
 
-This writes 1x and @1.5x PNG files. Add `--acik` for the light theme.
+This writes 1x and @1.5x PNG files. Add `--acik` for the light theme. The same option is available for `--panel-png` and `--simge-png`.
 
 ## Supported providers
 

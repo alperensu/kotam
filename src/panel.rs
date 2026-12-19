@@ -2,6 +2,8 @@ use crate::{
     model::Snapshot,
     render::{self, Fonts},
     storage::History,
+    theme,
+    tooltip::Tooltip,
 };
 use anyhow::{Result, anyhow};
 use std::{mem::size_of, time::Instant};
@@ -9,15 +11,13 @@ use tiny_skia::Pixmap;
 use windows::{
     Win32::{
         Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
-        Graphics::{
-            Dwm::{
-                DWMNCRP_ENABLED, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE,
-                DWMWCP_ROUND, DwmSetWindowAttribute,
-            },
-            Gdi::*,
+        Graphics::{Dwm::*, Gdi::*},
+        System::{
+            LibraryLoader::GetModuleHandleW,
+            Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
         },
-        System::LibraryLoader::GetModuleHandleW,
         UI::{
+            Controls::MARGINS,
             HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
             Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE},
             WindowsAndMessaging::*,
@@ -38,6 +38,29 @@ fn post(code: usize, value: isize) {
 }
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_PAINT => {
+            unsafe {
+                let mut ps = PAINTSTRUCT::default();
+                let dc = BeginPaint(hwnd, &mut ps);
+                let target = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const PaintTarget;
+                if let Some(target) = target.as_ref() {
+                    let _ = BitBlt(
+                        dc,
+                        0,
+                        0,
+                        target.width as i32,
+                        target.height as i32,
+                        Some(target.dc),
+                        0,
+                        0,
+                        SRCCOPY,
+                    );
+                }
+                let _ = EndPaint(hwnd, &ps);
+            }
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
         WM_ACTIVATE if wp.0 & 0xffff == 0 => {
             post(CLOSE, hwnd.0 as isize);
             LRESULT(0)
@@ -106,6 +129,11 @@ pub(crate) struct Surface {
     w: u32,
     h: u32,
 }
+struct PaintTarget {
+    dc: HDC,
+    width: u32,
+    height: u32,
+}
 impl Surface {
     pub(crate) fn new(w: u32, h: u32) -> Result<Self> {
         unsafe {
@@ -145,6 +173,14 @@ impl Surface {
         }
     }
     pub(crate) fn copy(&mut self, image: &Pixmap) {
+        self.copy_faded(image, 255, None);
+    }
+    fn copy_faded(&mut self, image: &Pixmap, alpha: u8, base: Option<theme::Rgba>) {
+        // GDI can read the selected DIB asynchronously; flush before changing its bits.
+        unsafe {
+            let _ = GdiFlush();
+        }
+
         let dst =
             unsafe { std::slice::from_raw_parts_mut(self.bits, (self.w * self.h * 4) as usize) };
         for (d, s) in dst
@@ -153,7 +189,17 @@ impl Surface {
             .iter_mut()
             .zip(image.data().as_chunks::<4>().0)
         {
-            d.copy_from_slice(&[s[2], s[1], s[0], s[3]]);
+            let src = [s[2], s[1], s[0], s[3]];
+            if alpha == 255 {
+                d.copy_from_slice(&src);
+            } else {
+                let background = base.map_or([0; 4], |c| [c[2], c[1], c[0], c[3]]);
+                for k in 0..4 {
+                    d[k] = ((u16::from(src[k]) * u16::from(alpha)
+                        + u16::from(background[k]) * u16::from(255 - alpha))
+                        / 255) as u8;
+                }
+            }
         }
     }
     pub(crate) fn present(&self, hwnd: HWND, pos: Option<POINT>, alpha: u8) -> Result<()> {
@@ -193,6 +239,92 @@ impl Drop for Surface {
         }
     }
 }
+#[derive(Clone, Copy)]
+enum Motion {
+    Hidden,
+    Opening(Instant),
+    Open,
+    Closing(Instant, f32),
+}
+
+fn easing(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    let bezier = |u: f32, a: f32, b: f32| {
+        3.0 * (1.0 - u).powi(2) * u * a + 3.0 * (1.0 - u) * u * u * b + u * u * u
+    };
+    let (mut lo, mut hi) = (0.0, 1.0);
+    for _ in 0..16 {
+        let mid = (lo + hi) / 2.0;
+        if bezier(mid, 0.1, 0.2) < t {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    bezier((lo + hi) / 2.0, 0.9, 1.0)
+}
+
+fn configure_backdrop(hwnd: HWND) -> bool {
+    let appearance = theme::current();
+    let dark = i32::from(!appearance.apps.light);
+    let mut power = SYSTEM_POWER_STATUS::default();
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            std::ptr::from_ref(&dark).cast(),
+            size_of_val(&dark) as u32,
+        );
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            std::ptr::from_ref(&corner).cast(),
+            size_of_val(&corner) as u32,
+        );
+        let policy = DWMNCRP_ENABLED;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_NCRENDERING_POLICY,
+            std::ptr::from_ref(&policy).cast(),
+            size_of_val(&policy) as u32,
+        );
+        let saver = GetSystemPowerStatus(&mut power).is_ok() && power.SystemStatusFlag != 0;
+        let enabled = appearance.transparency
+            && !saver
+            && DwmIsCompositionEnabled().is_ok_and(|value| value.as_bool());
+        if enabled {
+            let backdrop = DWMSBT_TRANSIENTWINDOW;
+            let margins = MARGINS {
+                cxLeftWidth: -1,
+                cxRightWidth: -1,
+                cyTopHeight: -1,
+                cyBottomHeight: -1,
+            };
+            if DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                std::ptr::from_ref(&backdrop).cast(),
+                size_of_val(&backdrop) as u32,
+            )
+            .is_ok()
+                && DwmExtendFrameIntoClientArea(hwnd, &margins).is_ok()
+            {
+                return true;
+            }
+        }
+        let none = DWMSBT_NONE;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            std::ptr::from_ref(&none).cast(),
+            size_of_val(&none) as u32,
+        );
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &MARGINS::default());
+        false
+    }
+}
+
 pub struct Panel {
     pub hwnd: HWND,
     anchor: POINT,
@@ -200,11 +332,19 @@ pub struct Panel {
     monitor: RECT,
     scale: f32,
     surface: Option<Surface>,
+    // The window callback borrows only immutable GDI metadata. Its address
+    // remains valid even when the pixel buffer is updated by the event loop.
+    paint_target: Option<Box<PaintTarget>>,
+    image: Option<Pixmap>,
     pos: POINT,
     pub scroll: f32,
     pub max_scroll: f32,
-    pub hover: bool,
-    started: Instant,
+    footer: render::Footer,
+    hover: Option<render::Button>,
+    scroll_hover: bool,
+    tip: Option<Tooltip>,
+    acrylic: bool,
+    motion: Motion,
 }
 impl Panel {
     pub fn open(anchor: POINT) -> Result<Self> {
@@ -221,7 +361,7 @@ impl Panel {
             let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
             let instance = GetModuleHandleW(None)?;
             let hwnd = CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                 CLASS,
                 w!("Kotam"),
                 WS_POPUP,
@@ -234,20 +374,7 @@ impl Panel {
                 Some(instance.into()),
                 None,
             )?;
-            let corner = DWMWCP_ROUND;
-            let policy = DWMNCRP_ENABLED;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                &corner as *const _ as *const std::ffi::c_void,
-                size_of_val(&corner) as u32,
-            );
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_NCRENDERING_POLICY,
-                &policy as *const _ as *const std::ffi::c_void,
-                size_of_val(&policy) as u32,
-            );
+            let acrylic = configure_backdrop(hwnd);
             Ok(Self {
                 hwnd,
                 anchor,
@@ -255,21 +382,77 @@ impl Panel {
                 monitor: info.rcMonitor,
                 scale: dx as f32 / 96.0,
                 surface: None,
+                paint_target: None,
+                image: None,
                 pos: POINT::default(),
                 scroll: 0.0,
                 max_scroll: 0.0,
-                hover: false,
-                started: Instant::now(),
+                footer: render::Footer::default(),
+                hover: None,
+                scroll_hover: false,
+                tip: None,
+                acrylic,
+                motion: Motion::Hidden,
             })
         }
     }
-    pub fn button_hit(&self, lp: isize, busy: bool) -> bool {
-        if busy {
-            return false;
-        }
+    pub fn update_theme(&mut self) {
+        self.tip = None;
+        self.hover = None;
+        self.acrylic = configure_backdrop(self.hwnd);
+    }
+    pub fn button_hit(&self, lp: isize, busy: bool) -> Option<render::Button> {
         let x = (lp as i16) as f32 / self.scale;
         let y = ((lp >> 16) as i16) as f32 / self.scale;
-        (310.0..=364.0).contains(&x) && (12.0..=36.0).contains(&y)
+        self.footer.hit(x, y, busy)
+    }
+    pub fn menu_anchor(&self) -> POINT {
+        POINT {
+            x: self.pos.x
+                + ((self.footer.settings_x + self.footer.settings_width) * self.scale) as i32,
+            y: self.pos.y + ((self.footer.top + 8.0) * self.scale) as i32,
+        }
+    }
+    pub fn set_hover(&mut self, lp: Option<isize>, busy: bool) -> bool {
+        let hover = lp.and_then(|lp| self.button_hit(lp, busy));
+        let scroll = lp.is_some_and(|lp| {
+            let x = (lp as i16) as f32 / self.scale;
+            let y = ((lp >> 16) as i16) as f32 / self.scale;
+            self.max_scroll > 0.0 && x >= 348.0 && y < self.footer.top
+        });
+        if hover == self.hover && scroll == self.scroll_hover {
+            return false;
+        }
+        self.tip = None;
+        self.hover = hover;
+        self.scroll_hover = scroll;
+        if let Some(button) = hover {
+            let (x, width, label) = match button {
+                render::Button::Refresh => (
+                    self.footer.refresh_x,
+                    self.footer.refresh_width,
+                    crate::i18n::t("refresh"),
+                ),
+                render::Button::Settings => (
+                    self.footer.settings_x,
+                    self.footer.settings_width,
+                    crate::i18n::t("settings_short"),
+                ),
+            };
+            let point = POINT {
+                x: self.pos.x + ((x + width / 2.0) * self.scale) as i32,
+                y: self.pos.y + ((self.footer.top + 8.0) * self.scale) as i32,
+            };
+            self.tip = Tooltip::show(
+                self.hwnd,
+                label,
+                point,
+                theme::current().apps.light,
+                self.scale,
+            )
+            .ok();
+        }
+        true
     }
     fn position(&self, w: i32, h: i32) -> POINT {
         let r = self.work;
@@ -285,7 +468,7 @@ impl Panel {
             (self.anchor.x - w / 2, r.bottom - h - gap)
         };
         POINT {
-            x: x.clamp(r.left, (r.right - w).max(r.left)),
+            x: x.clamp(r.left, (r.right - w - gap).max(r.left)),
             y: y.clamp(r.top, (r.bottom - h).max(r.top)),
         }
     }
@@ -306,48 +489,133 @@ impl Panel {
             height,
             self.scroll,
             busy,
-            self.hover,
+            render::PanelStyle {
+                theme: theme::current().apps,
+                acrylic: self.acrylic,
+                hover: self.hover,
+                scroll_hover: self.scroll_hover,
+            },
         );
         self.max_scroll = frame.max_scroll;
         self.scroll = self.scroll.min(self.max_scroll);
+        self.footer = frame.footer;
         let (w, h) = (frame.image.width(), frame.image.height());
         self.pos = self.position(w as i32, h as i32);
         if self.surface.as_ref().is_none_or(|s| s.w != w || s.h != h) {
-            self.surface = Some(Surface::new(w, h)?);
+            let surface = Surface::new(w, h)?;
+            let target = Box::new(PaintTarget {
+                dc: surface.dc,
+                width: w,
+                height: h,
+            });
+            unsafe {
+                SetWindowLongPtrW(
+                    self.hwnd,
+                    GWLP_USERDATA,
+                    &*target as *const PaintTarget as isize,
+                );
+            }
+            self.paint_target = Some(target);
+            self.surface = Some(surface);
         }
-        let alpha = self.alpha();
-        let surface = self.surface.as_mut().unwrap();
-        surface.copy(&frame.image);
-        surface.present(self.hwnd, Some(self.pos), alpha)?;
+        self.image = Some(frame.image);
+        self.present()?;
         Ok(())
     }
     pub fn show(&mut self) {
-        self.started = Instant::now();
+        self.motion = Motion::Opening(Instant::now());
+        let _ = self.present();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOW);
             let _ = SetForegroundWindow(self.hwnd);
-            SetTimer(Some(self.hwnd), FADE_TIMER, 16, None);
+            if SetTimer(Some(self.hwnd), FADE_TIMER, 16, None) == 0 {
+                self.motion = Motion::Open;
+                let _ = self.present();
+            }
         }
     }
-    fn alpha(&self) -> u8 {
-        (self.started.elapsed().as_millis().min(200) * 255 / 200) as u8
+    pub fn closing(&self) -> bool {
+        matches!(self.motion, Motion::Closing(..))
     }
-    pub fn fade(&self) {
-        let alpha = self.alpha();
-        if let Some(s) = &self.surface {
-            let _ = s.present(self.hwnd, Some(self.pos), alpha);
+    pub fn finish_open(&mut self) {
+        if matches!(self.motion, Motion::Opening(_)) {
+            self.motion = Motion::Open;
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), FADE_TIMER);
+            }
+            let _ = self.present();
         }
-        if alpha == 255 {
+    }
+    pub fn close(&mut self) -> bool {
+        if self.closing() {
+            return false;
+        }
+        self.tip = None;
+        self.motion = Motion::Closing(Instant::now(), self.progress());
+        unsafe { SetTimer(Some(self.hwnd), FADE_TIMER, 16, None) == 0 }
+    }
+    fn progress(&self) -> f32 {
+        match self.motion {
+            Motion::Hidden => 0.0,
+            Motion::Opening(start) => easing(start.elapsed().as_secs_f32() / 0.25),
+            Motion::Open => 1.0,
+            Motion::Closing(start, from) => {
+                from * (1.0 - (start.elapsed().as_secs_f32() / 0.12).clamp(0.0, 1.0))
+            }
+        }
+    }
+    fn present(&mut self) -> Result<()> {
+        let progress = self.progress();
+        let shift = if matches!(self.motion, Motion::Opening(_) | Motion::Hidden) {
+            (16.0 * self.scale * (1.0 - progress)).round() as i32
+        } else {
+            0
+        };
+        let (Some(image), Some(surface)) = (&self.image, &mut self.surface) else {
+            return Ok(());
+        };
+        let base = (!self.acrylic).then_some(theme::current().apps.base);
+        surface.copy_faded(image, (progress * 255.0).round() as u8, base);
+        unsafe {
+            SetWindowPos(
+                self.hwnd,
+                None,
+                self.pos.x,
+                self.pos.y + shift,
+                surface.w as i32,
+                surface.h as i32,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            )?;
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+            let _ = UpdateWindow(self.hwnd);
+        }
+        Ok(())
+    }
+    /// Returns true when the close transition has finished.
+    pub fn fade(&mut self) -> bool {
+        let done = match self.motion {
+            Motion::Opening(start) if start.elapsed().as_millis() >= 250 => {
+                self.motion = Motion::Open;
+                true
+            }
+            Motion::Closing(start, _) if start.elapsed().as_millis() >= 120 => return true,
+            _ => false,
+        };
+        let _ = self.present();
+        if done {
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), FADE_TIMER);
             }
         }
+        false
     }
 }
 impl Drop for Panel {
     fn drop(&mut self) {
+        self.tip = None;
         unsafe {
             let _ = KillTimer(Some(self.hwnd), FADE_TIMER);
+            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(self.hwnd);
         }
     }

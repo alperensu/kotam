@@ -8,13 +8,17 @@ Kotam, yapay zeka aboneliklerinin kalan limitlerini, sıfırlanma zamanlarını 
 
 ![Kotam tepsi simgeleri](docs/icons.png)
 
-Ekran görüntülerindeki ölçümler ve geçmiş tamamen sahte örnek verilerdir. [İngilizce panel görüntüsü](docs/panel-en.png).
+[Açık tema tepsi simgeleri](docs/icons-light.png).
+
+Ekran görüntülerindeki ölçümler ve geçmiş örnek verilerdir. Panel önizlemelerinde düz yedek zemin kullanılır. Desteklenen Windows 11 sistemlerinde canlı panel sistem akriliğini kullanır. [Açık tema paneli](docs/panel-light.png) · [İngilizce panel](docs/panel-en.png).
 
 ## Görev çubuğu göstergesi (Taskbar widget)
 
 Gösterge, birincil Windows 11 görev çubuğunda bildirim alanının hemen solunda görünür. Seçili her aboneliğin sağlayıcı renginde noktası, en dar geçerli kotanın kalanını gösteren halkası ve yüzde ya da kredi bakiyesi bulunur. Üzerine gelince sıfırlanma süreleri görünür; sol tık ayrıntı panelini açıp kapatır, sağ tık tepsi menüsünü açar. DPI ve sistem temasına uyum sağlar; yer daraldığında yalnız halkalar görünür.
 
 ![Kotam görev çubuğu göstergesi (sahte örnek veri)](docs/taskbar.png)
+
+[Açık tema göstergesi](docs/taskbar-light.png).
 
 Kotam menüsünden göstergeyi açıp kapatabilir ve abonelikleri seçebilirsiniz. Varsayılan olarak algılanan en fazla üç abonelik seçilir. Gösterge oluşturulamazsa kota simgeleri tepside gösterilir. Kotam logosu menüye ve çıkış komutuna erişim sağlar. Gösterge yalnız birincil ekranı destekler. Çok sayıda uygulama açıkken görev düğmelerine yer bırakmak için sıkışık moda geçebilir veya gizlenebilir. Kapatmak için `gorev_cubugu = false` ayarını kullanın. Eski kullanıcılar, gösterge açıkken yinelenen kota simgelerini önlemek için `tepside = []` ayarını kullanabilir.
 
@@ -24,7 +28,7 @@ Görev çubuğuna bağlanmadan sahte JSON verisinden tanı görseli oluşturmak 
 ./kotam.exe --gosterge-png ./taskbar.png --ornek tests/ornekler/gosterge.json --dil tr
 ```
 
-Komut 1x ve @1.5x PNG dosyalarını yazar. Açık tema için `--acik` ekleyin.
+Komut 1x ve @1.5x PNG dosyalarını yazar. Açık tema için `--acik` ekleyin. Bu seçenek `--panel-png` ve `--simge-png` için de geçerlidir.
 
 ## Desteklenen sağlayıcılar
 

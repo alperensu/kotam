@@ -10,6 +10,8 @@ mod render;
 mod storage;
 mod sys;
 mod taskbar;
+mod theme;
+mod tooltip;
 mod widget;
 
 use anyhow::{Context, Result};
@@ -525,9 +527,18 @@ impl App {
             widget::CHANGED if !debounced(&mut self.changed_at, Instant::now()) => {
                 self.sync_icons()
             }
+            widget::THEME => {
+                theme::refresh();
+                theme::menu_theme();
+                if let Some(p) = &mut self.panel {
+                    p.update_theme();
+                }
+                self.sync_icons();
+                self.redraw();
+            }
             widget::LEFT => {
                 if let Some(w) = &mut self.widget {
-                    w.hide_tip();
+                    let _ = w.hover(&mut self.fonts, None);
                     if let Some(r) = w.bounds() {
                         self.toggle(
                             POINT {
@@ -542,15 +553,9 @@ impl App {
             widget::TRAY_LEFT => self.toggle(cursor(), false),
             widget::RIGHT | widget::TRAY_RIGHT => {
                 if let Some(w) = &mut self.widget {
-                    w.hide_tip();
+                    let _ = w.hover(&mut self.fonts, None);
                 }
-                unsafe {
-                    let _ = SetForegroundWindow(self.observer.0);
-                    self.menus
-                        .menu
-                        .show_context_menu_for_hwnd(self.observer.0.0 as isize, None);
-                    let _ = PostMessageW(Some(self.observer.0), WM_NULL, WPARAM(0), LPARAM(0));
-                }
+                self.show_menu(None);
             }
             widget::MOVE | widget::LEAVE => {
                 if let Some(w) = &mut self.widget {
@@ -562,6 +567,45 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+    fn show_menu(&self, anchor: Option<POINT>) {
+        unsafe {
+            let hwnd = self.observer.0;
+            let _ = SetForegroundWindow(hwnd);
+            if let Some(point) = anchor {
+                // Use the same native menu and muda command handler, with bottom
+                // alignment so it opens directly above the settings button.
+                self.menus
+                    .menu
+                    .attach_menu_subclass_for_hwnd(hwnd.0 as isize);
+                let menu = HMENU(self.menus.menu.hpopupmenu() as *mut _);
+                let selected = TrackPopupMenu(
+                    menu,
+                    TPM_RIGHTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
+                    point.x,
+                    point.y,
+                    None,
+                    hwnd,
+                    None,
+                );
+                if selected.0 > 0 {
+                    SendMessageW(
+                        hwnd,
+                        WM_COMMAND,
+                        Some(WPARAM(selected.0 as usize)),
+                        Some(LPARAM(0)),
+                    );
+                }
+                self.menus
+                    .menu
+                    .detach_menu_subclass_from_hwnd(hwnd.0 as isize);
+            } else {
+                self.menus
+                    .menu
+                    .show_context_menu_for_hwnd(hwnd.0 as isize, None);
+            }
+            let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         }
     }
     fn redraw(&mut self) {
@@ -635,7 +679,14 @@ impl App {
             });
             let size = sys::icon_size(point);
             let initial = !self.attempted;
-            let pix = render::icon(&mut self.fonts, p, now, initial, size);
+            let pix = render::icon(
+                &mut self.fonts,
+                p,
+                now,
+                initial,
+                size,
+                theme::current().taskbar,
+            );
             let rgba = render::icon_rgba(&pix);
             let tip = if key == "kotam" {
                 "Kotam".into()
@@ -1008,11 +1059,15 @@ impl App {
         }
     }
     fn toggle(&mut self, point: POINT, force: bool) {
-        if self.panel.is_some() {
-            if !force {
+        if let Some(p) = &mut self.panel {
+            if force && p.closing() {
                 self.panel = None;
+            } else {
+                if !force && p.close() {
+                    self.panel = None;
+                }
+                return;
             }
-            return;
         }
         if !force
             && self
@@ -1030,7 +1085,7 @@ impl App {
             self.refresh();
         }
         if let Some(w) = &mut self.widget {
-            w.hide_tip();
+            let _ = w.hover(&mut self.fonts, None);
         }
         match Panel::open(point) {
             Ok(mut p) => {
@@ -1049,7 +1104,7 @@ impl App {
     fn panel_event(&mut self, code: usize, value: isize) {
         let Some(p) = &mut self.panel else { return };
         match code {
-            panel::CLOSE if p.hwnd.0 as isize == value => {
+            panel::CLOSE if p.hwnd.0 as isize == value && !p.closing() => {
                 let pt = cursor();
                 if self
                     .icons
@@ -1060,21 +1115,32 @@ impl App {
                 {
                     self.closed_on_tray = Some(Instant::now());
                 }
-                self.panel = None;
+                if p.close() {
+                    self.panel = None;
+                }
             }
-            panel::REFRESH if p.button_hit(value, self.busy) => self.refresh(),
-            panel::SCROLL => {
+            panel::REFRESH if !p.closing() => match p.button_hit(value, self.busy) {
+                Some(render::Button::Refresh) => self.refresh(),
+                Some(render::Button::Settings) => {
+                    p.set_hover(None, self.busy);
+                    p.finish_open();
+                    let anchor = p.menu_anchor();
+                    self.show_menu(Some(anchor));
+                }
+                None => {}
+            },
+            panel::SCROLL if !p.closing() => {
                 p.scroll = (p.scroll - value as f32 / 120.0 * 48.0).clamp(0.0, p.max_scroll);
                 self.redraw();
             }
-            panel::HOVER | panel::UNHOVER => {
-                let hover = code == panel::HOVER && p.button_hit(value, self.busy);
-                if hover != p.hover {
-                    p.hover = hover;
+            panel::HOVER | panel::UNHOVER if !p.closing() => {
+                if p.set_hover((code == panel::HOVER).then_some(value), self.busy) {
                     self.redraw();
                 }
             }
-            panel::FADE if p.hwnd.0 as isize == value => p.fade(),
+            panel::FADE if p.hwnd.0 as isize == value && p.fade() => {
+                self.panel = None;
+            }
             _ => {}
         }
     }
@@ -1153,6 +1219,9 @@ fn run() -> Result<()> {
         .inspect_err(|_| message_box("Kotam başlatılamadı. / Could not start Kotam."))?;
     let config = loaded.config;
     i18n::install(&config.dil);
+    theme::refresh();
+    tooltip::init();
+    theme::menu_theme();
     panel::register()?;
     let menus = Menus::new(&config)?;
     let sources = loaded
@@ -1367,7 +1436,7 @@ fn live_png(args: &[std::ffi::OsString]) -> Result<()> {
         30_000.0,
         0.0,
         false,
-        false,
+        render::PanelStyle::preview(theme::current().apps),
     )
     .image
     .save_png(&path)?;
@@ -1381,7 +1450,7 @@ fn live_png(args: &[std::ffi::OsString]) -> Result<()> {
             .iter()
             .find(|p| p.key == key)
             .unwrap_or(&empty);
-        render::icon(&mut fonts, pool, now, false, 32)
+        render::icon(&mut fonts, pool, now, false, 32, theme::current().taskbar)
             .save_png(parent.join(format!("simge-{}-32.png", icon_file_key(&key))))?;
     }
     Ok(())
@@ -1397,7 +1466,7 @@ fn debug(args: &[std::ffi::OsString]) -> Result<bool> {
     if !["--panel-png", "--simge-png", "--gosterge-png"].contains(&mode) {
         return Ok(false);
     }
-    let light = mode == "--gosterge-png" && args.last().is_some_and(|a| a == "--acik");
+    let light = args.last().is_some_and(|a| a == "--acik");
     let args = if light { &args[..args.len() - 1] } else { args };
     anyhow::ensure!(
         (args.len() == 4
@@ -1421,8 +1490,10 @@ fn debug(args: &[std::ffi::OsString]) -> Result<bool> {
         .unwrap_or_default();
     let mut snapshot = model::parse(&value.to_string(), now)?;
     snapshot.pools.retain(|p| value[&p.key].is_object());
+    snapshot.measured = Some(now);
     let path = PathBuf::from(&args[1]);
     let mut fonts = Fonts::load()?;
+    let theme = theme::Theme::new(light, &[]);
     if mode == "--gosterge-png" {
         widget::png(&mut fonts, &snapshot, now, &path, light)?;
     } else if mode == "--panel-png" {
@@ -1430,7 +1501,15 @@ fn debug(args: &[std::ffi::OsString]) -> Result<bool> {
             std::fs::create_dir_all(parent)?;
         }
         render::panel(
-            &mut fonts, &snapshot, &history, now, 1.0, 30_000.0, 0.0, false, false,
+            &mut fonts,
+            &snapshot,
+            &history,
+            now,
+            1.0,
+            30_000.0,
+            0.0,
+            false,
+            render::PanelStyle::preview(theme),
         )
         .image
         .save_png(&path)?;
@@ -1441,7 +1520,7 @@ fn debug(args: &[std::ffi::OsString]) -> Result<bool> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
-        render::icon_sheet(&mut fonts, &snapshot, now).save_png(path)?;
+        render::icon_sheet(&mut fonts, &snapshot, now, theme).save_png(path)?;
     } else {
         std::fs::create_dir_all(&path)?;
         for (index, p) in snapshot.pools.iter().enumerate() {
@@ -1451,7 +1530,7 @@ fn debug(args: &[std::ffi::OsString]) -> Result<bool> {
                 format!("havuz-{index}")
             };
             for size in [16, 24, 32] {
-                render::icon(&mut fonts, p, now, false, size)
+                render::icon(&mut fonts, p, now, false, size, theme)
                     .save_png(path.join(format!("{key}-{size}.png")))?;
             }
         }

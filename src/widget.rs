@@ -4,6 +4,8 @@ use crate::{
     panel::Surface,
     render::{self, Fonts},
     storage::Config,
+    theme::{self, Rgba, Theme},
+    tooltip::Tooltip,
 };
 use anyhow::{Result, anyhow};
 use std::time::Instant;
@@ -11,7 +13,7 @@ use tiny_skia::{Color, FillRule, LineCap, PathBuilder, Pixmap, Stroke, Transform
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-        System::{LibraryLoader::GetModuleHandleW, Registry::*, Threading::GetCurrentProcessId},
+        System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentProcessId},
         UI::{
             HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
@@ -31,7 +33,7 @@ pub const TRAY_LEFT: usize = 7;
 pub const TRAY_RIGHT: usize = 8;
 const CLASS: PCWSTR = w!("KotamTaskbarWidget");
 const OBSERVER: PCWSTR = w!("KotamShellObserver");
-const TIP: PCWSTR = w!("KotamWidgetTip");
+pub const THEME: usize = 9;
 const ANIMATION_MS: f32 = 450.0;
 
 fn post(code: usize, value: isize) {
@@ -64,7 +66,10 @@ static TASKBAR_CREATED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
 unsafe extern "system" fn observer_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         m if Some(&m) == TASKBAR_CREATED.get() => post(RESTART, 0),
-        WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DPICHANGED => post(CHANGED, 0),
+        WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE | WM_POWERBROADCAST => {
+            post(THEME, 0)
+        }
+        WM_DISPLAYCHANGE | WM_DPICHANGED => post(CHANGED, 0),
         crate::native_tray::CALLBACK => match lp.0 as u32 {
             WM_LBUTTONUP => post(TRAY_LEFT, 0),
             WM_RBUTTONUP => post(TRAY_RIGHT, 0),
@@ -74,19 +79,13 @@ unsafe extern "system" fn observer_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
     }
     LRESULT(0)
 }
-unsafe extern "system" fn tip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
-}
 pub struct Observer(pub HWND);
 impl Observer {
     pub fn new() -> Result<Self> {
         unsafe {
             let instance = GetModuleHandleW(None)?;
-            let classes: [(PCWSTR, WNDPROC); 3] = [
-                (CLASS, Some(proc)),
-                (OBSERVER, Some(observer_proc)),
-                (TIP, Some(tip_proc)),
-            ];
+            let classes: [(PCWSTR, WNDPROC); 2] =
+                [(CLASS, Some(proc)), (OBSERVER, Some(observer_proc))];
             for (name, callback) in classes {
                 let class = WNDCLASSW {
                     lpszClassName: name,
@@ -148,25 +147,8 @@ pub fn keys(c: &Config, snapshot: &Snapshot) -> Vec<String> {
             .collect()
     }
 }
-fn theme_color(light: bool) -> [u8; 3] {
-    if light { [26; 3] } else { [255; 3] }
-}
 pub(crate) fn light_theme() -> bool {
-    let mut value = 0u32;
-    let mut size = 4;
-    unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
-            w!("SystemUsesLightTheme"),
-            RRF_RT_REG_DWORD,
-            None,
-            Some((&mut value as *mut u32).cast()),
-            Some(&mut size),
-        )
-        .is_ok()
-            && value != 0
-    }
+    theme::system_light()
 }
 fn credit_label(n: f64) -> String {
     if n < 1000.0 {
@@ -366,7 +348,7 @@ fn arc(
     scale: f32,
     start: f32,
     sweep: f32,
-    rgb: [u8; 3],
+    rgb: Rgba,
     alpha: u8,
 ) {
     if sweep <= 0.0 {
@@ -405,7 +387,7 @@ fn image(
     height: u32,
     scale: f32,
     compact: bool,
-    light: bool,
+    theme: Theme,
     hover: Option<usize>,
     now: Instant,
 ) -> Result<Pixmap> {
@@ -413,7 +395,7 @@ fn image(
     let mut pm = Pixmap::new(width, height).ok_or_else(|| anyhow!("Invalid widget dimensions"))?;
     // Nonzero alpha makes the entire widget reliably hit-testable.
     pm.fill(Color::from_rgba8(0, 0, 0, 1));
-    let color = theme_color(light);
+    let color = theme.text;
     let cy = height as f32 / 2.0;
     for (index, (i, (x, width))) in items.iter().zip(spans).enumerate() {
         if hover == Some(index)
@@ -427,46 +409,26 @@ fn image(
         {
             pm.fill_path(
                 &path,
-                &render::paint(
-                    if light { [0; 3] } else { [255; 3] },
-                    if light { 15 } else { 20 },
-                ),
+                &render::paint(theme.hover, 255),
                 FillRule::Winding,
                 Transform::identity(),
                 None,
             );
         }
         let center = (x + 9.0 * scale, cy);
-        if i.value == Value::Unknown {
-            for n in 0..8 {
-                arc(
-                    &mut pm,
-                    center,
-                    scale,
-                    angle(n as f32 / 8.0),
-                    angle(0.05),
-                    color,
-                    56,
-                );
-            }
-        } else {
-            arc(&mut pm, center, scale, 0.0, angle(1.0), color, 56);
-        }
+        arc(&mut pm, center, scale, 0.0, angle(1.0), color, 56);
         if let Some(target) = i.value.ratio() {
-            arc(
-                &mut pm,
-                center,
-                scale,
-                0.0,
-                angle(i.ratio(now)),
-                render::status(Some(target as f64 * 100.0)),
-                255,
-            );
+            let color = if i.value == Value::Unlimited {
+                theme.success
+            } else {
+                theme.status(Some(target as f64 * 100.0))
+            };
+            arc(&mut pm, center, scale, 0.0, angle(i.ratio(now)), color, 255);
         }
         if let Some(path) = PathBuilder::from_circle(center.0, center.1, 3.0 * scale) {
             pm.fill_path(
                 &path,
-                &render::paint(render::provider(&i.key), 255),
+                &render::paint(render::provider(&i.key, theme), 255),
                 FillRule::Winding,
                 Transform::identity(),
                 None,
@@ -497,12 +459,12 @@ pub struct Widget {
     parent: HWND,
     placement: Option<Placement>,
     scale: f32,
-    light: bool,
+    theme: Theme,
     items: Vec<Item>,
     hover: Option<usize>,
     surface: Option<Surface>,
     dimensions: (u32, u32),
-    tip: Option<HWND>,
+    tip: Option<Tooltip>,
 }
 impl Widget {
     pub fn new() -> Result<Self> {
@@ -528,7 +490,7 @@ impl Widget {
             parent,
             placement: None,
             scale: 1.0,
-            light: false,
+            theme: theme::current().taskbar,
             items: Vec::new(),
             hover: None,
             surface: None,
@@ -631,7 +593,7 @@ impl Widget {
         let tray = unsafe { FindWindowExW(Some(self.parent), None, w!("TrayNotifyWnd"), None)? };
         let tray = rect(tray)?;
         let scale = unsafe { GetDpiForWindow(self.parent) }.max(96) as f32 / 96.0;
-        let light = shell.light;
+        let theme = theme::current().taskbar;
         let mut foreign = Vec::new();
         unsafe {
             let mut pid = 0;
@@ -664,11 +626,11 @@ impl Widget {
             )
         };
         let changed = self.placement != desired
-            || self.light != light
+            || self.theme != theme
             || self.scale != scale
             || desired.is_some_and(|p| rect(self.hwnd).ok() != Some(p.rect));
         self.scale = scale;
-        self.light = light;
+        self.theme = theme;
         if changed {
             self.hide_tip();
         }
@@ -706,7 +668,7 @@ impl Widget {
             (p.rect.bottom - p.rect.top) as u32,
             self.scale,
             p.compact,
-            self.light,
+            self.theme,
             self.hover,
             Instant::now(),
         )?;
@@ -740,77 +702,23 @@ impl Widget {
         self.hover = hover;
         self.draw(fonts)?;
         if let Some(index) = hover {
-            let tip = &self.items[index].tip;
-            let scale = self.scale;
-            let width = (fonts.width(tip, 12.0 * scale, 400.0) + 16.0 * scale).ceil() as u32;
-            let height = (28.0 * scale).ceil() as u32;
-            let mut pm = Pixmap::new(width, height).ok_or_else(|| anyhow!("Tooltip too large"))?;
-            if let Some(path) =
-                render::rounded_path(0.0, 0.0, width as f32, height as f32, 4.0 * scale)
-            {
-                pm.fill_path(
-                    &path,
-                    &render::paint(if self.light { [243; 3] } else { [31; 3] }, 255),
-                    FillRule::Winding,
-                    Transform::identity(),
-                    None,
-                );
-            }
-            fonts.draw(
-                &mut pm,
-                tip,
-                (8.0 * scale, 8.0 * scale),
-                12.0 * scale,
-                400.0,
-                theme_color(self.light),
-            );
-            let hwnd = unsafe {
-                CreateWindowExW(
-                    WS_EX_LAYERED
-                        | WS_EX_NOACTIVATE
-                        | WS_EX_TOOLWINDOW
-                        | WS_EX_TOPMOST
-                        | WS_EX_TRANSPARENT,
-                    TIP,
-                    w!("Kotam"),
-                    WS_POPUP,
-                    0,
-                    0,
-                    0,
-                    0,
-                    None,
-                    None,
-                    Some(GetModuleHandleW(None)?.into()),
-                    None,
-                )?
+            let point = POINT {
+                x: (p.rect.left as f32 + spans[index].0 + spans[index].1 / 2.0) as i32,
+                y: p.rect.top,
             };
-            self.tip = Some(hwnd);
-            let mut surface = Surface::new(width, height)?;
-            surface.copy(&pm);
-            let x = (p.rect.left as f32 + spans[index].0 + spans[index].1 / 2.0
-                - width as f32 / 2.0) as i32;
-            let screen = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-            surface.present(
-                hwnd,
-                Some(POINT {
-                    x: x.clamp(0, (screen - width as i32).max(0)),
-                    y: p.rect.top - height as i32 - (4.0 * scale) as i32,
-                }),
-                255,
-            )?;
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            }
+            self.tip = Some(Tooltip::show(
+                self.hwnd,
+                &self.items[index].tip,
+                point,
+                self.theme.light,
+                self.scale,
+            )?);
         }
         Ok(())
     }
     pub fn hide_tip(&mut self) {
         self.hover = None;
-        if let Some(hwnd) = self.tip.take() {
-            unsafe {
-                let _ = DestroyWindow(hwnd);
-            }
-        }
+        self.tip = None;
     }
 }
 impl Drop for Widget {
@@ -838,6 +746,7 @@ pub fn png(
         .collect::<Vec<_>>();
     let instant = Instant::now();
     let items = items(snapshot, &selected, now, instant, Vec::new());
+    let theme = Theme::new(light, &[]);
     for scale in [1.0, 1.5] {
         let widget = image(
             fonts,
@@ -845,14 +754,14 @@ pub fn png(
             (48.0 * scale) as u32,
             scale,
             false,
-            light,
+            theme,
             None,
             instant,
         )?;
         let mut background = Pixmap::new(widget.width() + (16.0 * scale) as u32, widget.height())
             .ok_or_else(|| anyhow!("Invalid preview dimensions"))?;
-        let v = if light { 243 } else { 28 };
-        background.fill(Color::from_rgba8(v, v, v, 255));
+        let v = theme.base;
+        background.fill(Color::from_rgba8(v[0], v[1], v[2], v[3]));
         background.draw_pixmap(
             (8.0 * scale) as i32,
             0,
@@ -1047,8 +956,8 @@ mod tests {
     }
     #[test]
     fn themes_and_defaults() {
-        assert_eq!(theme_color(false), [255; 3]);
-        assert_eq!(theme_color(true), [26; 3]);
+        assert_eq!(Theme::new(false, &[]).text, [255; 4]);
+        assert_eq!(Theme::new(true, &[]).text, [0, 0, 0, 228]);
         let snapshot = Snapshot {
             pools: ["meshy", "copilot", "codex", "claude"]
                 .into_iter()

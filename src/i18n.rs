@@ -126,6 +126,7 @@ pub fn t(key: &str) -> &'static str {
         "waiting" => ("Yeni ölçüm bekleniyor", "Waiting for new measurement"),
         "no_data" => ("Veri alınamadı", "Data unavailable"),
         "waiting_data" => ("Veri bekleniyor", "Waiting for data"),
+        "settings_short" => ("Ayarlar", "Settings"),
         "refresh" => ("Yenile", "Refresh"),
         "refreshing" => ("Yenileniyor…", "Refreshing…"),
         "trend" => (
