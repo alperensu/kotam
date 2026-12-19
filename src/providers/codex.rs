@@ -134,25 +134,56 @@ fn add_window(
     w.length_minutes = minutes;
     pool.windows.push(w);
 }
-// Rollouts can contain out-of-order timestamps. Reverse traversal keeps the
-// most recent physical entries available first while comparing event timestamps.
+// Each rollout file is scanned backwards and the scan stops at the first
+// (physically last) event that carries a valid timestamp. Across files the
+// event with the newest timestamp wins.
 type Measurement = Option<(Option<Time>, Value)>;
+struct CachedFile {
+    mtime: std::time::SystemTime,
+    len: u64,
+    // End of the last complete line; an appended region is scanned from here.
+    complete_to: u64,
+    best: Measurement,
+}
 #[derive(Default)]
 pub struct SessionCache {
-    files: HashMap<PathBuf, (std::time::SystemTime, u64, Measurement)>,
+    files: HashMap<PathBuf, CachedFile>,
 }
 
-fn scan_file(mut file: fs::File, newest: &mut Measurement, timed_out: impl Fn() -> bool) -> bool {
+// Keeps the physically later dated measurement of a file; undated events are
+// only a fallback.
+fn merge_measurement(newer: Measurement, older: Measurement) -> Measurement {
+    match (&newer, &older) {
+        (Some((Some(_), _)), _) => newer,
+        (_, Some((Some(_), _))) => older,
+        (Some(_), _) => newer,
+        _ => older,
+    }
+}
+
+// Scans `[start, end)` from the end towards `start`. Returns the end of the last
+// complete line when the scan finished (or stopped at a dated event), `None`
+// on a read error or timeout.
+fn scan_range(
+    file: &mut fs::File,
+    start: u64,
+    end: u64,
+    newest: &mut Measurement,
+    timed_out: &dyn Fn() -> bool,
+) -> Option<u64> {
     const BLOCK: usize = 64 * 1024;
     const LINE_LIMIT: usize = 1024 * 1024;
-    let Ok(mut offset) = file.metadata().map(|m| m.len()) else {
-        return false;
-    };
+    let mut offset = end;
     let mut block = vec![0; BLOCK];
     let mut line = Vec::new();
     let mut oversized = false;
-    let mut consider = |line: &mut Vec<u8>| {
+    let mut complete_to = start;
+    let mut seen_newline = false;
+    let mut done = false;
+    // Returns true when the line was a valid, dated rate_limits event.
+    let mut consider = |line: &mut Vec<u8>| -> bool {
         line.reverse();
+        let mut dated = false;
         if line.windows(13).any(|w| w == b"\"rate_limits\"")
             && let Ok(event) = serde_json::from_slice::<Value>(line)
         {
@@ -167,22 +198,29 @@ fn scan_file(mut file: fs::File, newest: &mut Measurement, timed_out: impl Fn() 
                 if newest.as_ref().is_none_or(|(t, _)| stamp > *t) {
                     *newest = Some((stamp, limits.clone()));
                 }
+                dated = stamp.is_some();
             }
         }
         line.clear();
+        dated
     };
-    while offset > 0 && !timed_out() {
-        let count = offset.min(BLOCK as u64) as usize;
+    'blocks: while offset > start && !timed_out() {
+        let count = (offset - start).min(BLOCK as u64) as usize;
         offset -= count as u64;
         if file.seek(SeekFrom::Start(offset)).is_err()
             || file.read_exact(&mut block[..count]).is_err()
         {
-            return false;
+            return None;
         }
-        for &byte in block[..count].iter().rev() {
+        for (index, &byte) in block[..count].iter().enumerate().rev() {
             if byte == b'\n' {
-                if !oversized {
-                    consider(&mut line);
+                if !seen_newline {
+                    seen_newline = true;
+                    complete_to = offset + index as u64 + 1;
+                }
+                if !oversized && consider(&mut line) {
+                    done = true;
+                    break 'blocks;
                 }
                 line.clear();
                 oversized = false;
@@ -196,10 +234,10 @@ fn scan_file(mut file: fs::File, newest: &mut Measurement, timed_out: impl Fn() 
             }
         }
     }
-    if offset == 0 && !oversized {
-        consider(&mut line);
+    if !done && offset == start && !oversized && consider(&mut line) {
+        done = true;
     }
-    offset == 0
+    (done || offset == start).then_some(complete_to)
 }
 fn scan_sessions(root: &Path, now: Time, cache: &mut SessionCache) -> Pool {
     let started = Instant::now();
@@ -237,24 +275,45 @@ fn scan_sessions(root: &Path, now: Time, cache: &mut SessionCache) -> Pool {
         .retain(|path, _| files.iter().any(|(_, p)| p == path));
     let mut newest: Measurement = None;
     for (_, path) in files {
-        let Ok(file) = fs::File::open(&path) else {
+        let Ok(mut file) = fs::File::open(&path) else {
             continue;
         };
         let Ok(metadata) = file.metadata() else {
             continue;
         };
+        let (mtime, len) = (metadata.modified().ok(), metadata.len());
+        let saved = cache
+            .files
+            .get(&path)
+            .map(|c| (c.mtime, c.len, c.complete_to, c.best.clone()));
         let mut found = None;
-        if let Some((mtime, len, saved)) = cache.files.get(&path)
-            && metadata.modified().ok() == Some(*mtime)
-            && metadata.len() == *len
-        {
-            found = saved.clone();
-        } else if scan_file(file, &mut found, timed_out)
-            && let Ok(mtime) = metadata.modified()
-        {
-            cache
-                .files
-                .insert(path, (mtime, metadata.len(), found.clone()));
+        // End of the last complete line when the cache entry must be (re)written.
+        let mut update = None;
+        match saved {
+            Some((saved_mtime, saved_len, _, best))
+                if Some(saved_mtime) == mtime && saved_len == len =>
+            {
+                found = best;
+            }
+            // The file only grew: scan just the appended part.
+            Some((_, saved_len, from, best)) if len > saved_len && from <= saved_len => {
+                update = scan_range(&mut file, from, len, &mut found, &timed_out);
+                found = merge_measurement(found, best);
+            }
+            _ => {
+                update = scan_range(&mut file, 0, len, &mut found, &timed_out);
+            }
+        }
+        if let (Some(complete_to), Some(mtime)) = (update, mtime) {
+            cache.files.insert(
+                path,
+                CachedFile {
+                    mtime,
+                    len,
+                    complete_to,
+                    best: found.clone(),
+                },
+            );
         }
         if let Some((stamp, limits)) = found
             && newest.as_ref().is_none_or(|(t, _)| stamp > *t)
@@ -327,6 +386,108 @@ mod tests {
         assert_eq!(cache.files.len(), 1);
         fs::remove_file(path).unwrap();
         fs::remove_dir(root).unwrap();
+    }
+    fn event(stamp: &str, used: u32) -> String {
+        format!(
+            r#"{{"timestamp":"{stamp}","type":"event_msg","payload":{{"type":"token_count","rate_limits":{{"primary":{{"used_percent":{used}}},"secondary":{{"used_percent":{used}}}}}}}}}"#
+        )
+    }
+    fn temp_root(name: &str) -> PathBuf {
+        let root = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join(format!("test-codex-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+    fn used(root: &Path, cache: &mut SessionCache) -> Option<f64> {
+        let now = "2026-12-19T20:00:00Z".parse().unwrap();
+        scan_sessions(root, now, cache)
+            .windows
+            .first()
+            .and_then(|w| w.used)
+    }
+    #[test]
+    fn appended_part_only_is_read_for_grown_file() {
+        let root = temp_root("incremental");
+        let path = root.join("events.jsonl");
+        let first = format!(
+            "{}\n{}\n",
+            event("2026-12-19T19:50:00Z", 10),
+            event("2026-12-19T19:55:00Z", 20)
+        );
+        fs::write(&path, &first).unwrap();
+        let mut cache = SessionCache::default();
+        assert_eq!(used(&root, &mut cache), Some(20.0));
+        assert_eq!(cache.files[&path].complete_to, first.len() as u64);
+        // Destroy the already scanned prefix: a grown file must not be read again from the start.
+        let mut bytes = vec![b'x'; first.len() - 1];
+        bytes.push(b'\n');
+        bytes.extend_from_slice(b"{\"not an event\":true}\n");
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(used(&root, &mut cache), Some(20.0));
+        // A dated event in the appended part replaces the cached one.
+        bytes.extend_from_slice(event("2026-12-19T19:58:00Z", 30).as_bytes());
+        bytes.push(b'\n');
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(used(&root, &mut cache), Some(30.0));
+        // A shrunk or rewritten file is scanned in full again.
+        fs::write(&path, format!("{}\n", event("2026-12-19T19:41:00Z", 5))).unwrap();
+        assert_eq!(used(&root, &mut cache), Some(5.0));
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn partial_last_line_is_completed_by_the_next_scan() {
+        let root = temp_root("partial");
+        let path = root.join("events.jsonl");
+        let full = event("2026-12-19T19:55:00Z", 40);
+        let (head, tail) = full.split_at(full.len() / 2);
+        let first = format!("{}\n{head}", event("2026-12-19T19:50:00Z", 10));
+        fs::write(&path, &first).unwrap();
+        let mut cache = SessionCache::default();
+        assert_eq!(used(&root, &mut cache), Some(10.0));
+        fs::write(&path, format!("{first}{tail}\n")).unwrap();
+        assert_eq!(used(&root, &mut cache), Some(40.0));
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn stops_at_first_dated_event_and_newest_stamp_wins_across_files() {
+        let root = temp_root("files");
+        // Physically last dated event of a file is its measurement.
+        fs::write(
+            root.join("c.jsonl"),
+            format!(
+                "{}\n{}\n{{\n",
+                event("2026-12-19T19:58:00Z", 99),
+                event("2026-12-19T19:20:00Z", 5)
+            ),
+        )
+        .unwrap();
+        let mut file = fs::File::open(root.join("c.jsonl")).unwrap();
+        let len = file.metadata().unwrap().len();
+        let mut found = None;
+        assert!(scan_range(&mut file, 0, len, &mut found, &|| false).is_some());
+        assert_eq!(found.unwrap().1["primary"]["used_percent"], 5);
+        drop(file);
+        fs::remove_file(root.join("c.jsonl")).unwrap();
+        // Across files the event with the newest timestamp wins, whatever the file order.
+        fs::write(
+            root.join("a.jsonl"),
+            format!(
+                "{}\n{}\n",
+                event("2026-12-19T19:30:00Z", 11),
+                event("2026-12-19T19:50:00Z", 22)
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("b.jsonl"),
+            format!("{}\n{{\n", event("2026-12-19T19:40:00Z", 33)),
+        )
+        .unwrap();
+        assert_eq!(used(&root, &mut SessionCache::default()), Some(22.0));
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn latest_dated_event_survives_bad_final_line() {

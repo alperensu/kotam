@@ -56,6 +56,29 @@ impl Default for Config {
         }
     }
 }
+const CONFIG_LIMIT: u64 = 1024 * 1024;
+const BACKUP_LIMIT: usize = 5;
+const BACKUP_PREFIX: &str = "ayarlar.toml.bozuk-";
+const CREDIT_LIMIT: f64 = 1e9;
+fn valid_credit(n: f64) -> bool {
+    n.is_finite() && n > 0.0 && n <= CREDIT_LIMIT
+}
+/// The settings file exists but cannot be used (not valid TOML, too large, wrong types).
+#[derive(Debug)]
+pub struct InvalidConfig;
+impl std::fmt::Display for InvalidConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("invalid settings file")
+    }
+}
+impl std::error::Error for InvalidConfig {}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Load {
+    /// Startup: an unusable file is backed up and replaced with defaults.
+    Startup,
+    /// While running: an unusable file is left untouched and reported as an error.
+    Hot,
+}
 impl Config {
     fn select_initial_tray(&mut self, detected: &[String]) {
         let mut keys = Vec::new();
@@ -66,6 +89,11 @@ impl Config {
             if detected.iter().any(|k| k == key) && !keys.iter().any(|k| k == key) {
                 keys.push(key.to_owned());
             }
+        }
+        if keys.is_empty() {
+            // Nothing detected yet: keep the default priority so a tool installed
+            // later shows up; the tray meanwhile shows the empty-state icon.
+            keys = model::KNOWN.iter().map(|k| (*k).into()).collect();
         }
         keys.truncate(3);
         self.tepside = keys;
@@ -110,7 +138,11 @@ meshy_aylik_kredi = {}
         c.windows_ile_baslat,
         toml::Value::String(c.copilot_gh_kullanici.clone().unwrap_or_default()),
         toml::Value::String(c.codex_hesap.clone().unwrap_or_default()),
-        c.meshy_aylik_kredi.unwrap_or_default(),
+        toml::Value::Float(
+            c.meshy_aylik_kredi
+                .filter(|n| valid_credit(*n))
+                .unwrap_or_default()
+        ),
     );
     #[derive(Serialize)]
     struct CustomCommands<'a> {
@@ -120,6 +152,13 @@ meshy_aylik_kredi = {}
 }
 pub struct Storage {
     pub dir: PathBuf,
+}
+fn detect_sources(c: &Config) -> Vec<String> {
+    crate::providers::sources(c)
+        .iter()
+        .filter(|p| p.detect())
+        .map(|p| p.key().to_owned())
+        .collect()
 }
 impl Storage {
     pub fn open() -> Result<Self> {
@@ -133,37 +172,64 @@ impl Storage {
         self.dir.join("ayarlar.toml")
     }
     pub fn load_config(&self) -> Result<Config> {
-        self.load_config_with(|c| {
-            crate::providers::sources(c)
-                .iter()
-                .filter(|p| p.detect())
-                .map(|p| p.key().to_owned())
-                .collect()
-        })
+        self.load(detect_sources, Load::Startup)
     }
+    #[cfg(test)]
     fn load_config_with(&self, detect: impl FnOnce(&Config) -> Vec<String>) -> Result<Config> {
+        self.load(detect, Load::Startup)
+    }
+    // Reads the file without modifying anything; `None` means it is unusable.
+    fn read_config(&self) -> Result<Option<Config>> {
+        let mut bytes = Vec::new();
+        fs::File::open(self.settings())?
+            .take(CONFIG_LIMIT + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > CONFIG_LIMIT {
+            return Ok(None);
+        }
+        Ok(std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|text| toml::from_str(text.trim_start_matches('\u{feff}')).ok()))
+    }
+    // Keeps the newest `BACKUP_LIMIT` backups of unusable settings files.
+    fn prune_backups(&self) {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return;
+        };
+        let mut backups: Vec<_> = entries
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(BACKUP_PREFIX))
+            .map(|e| e.path())
+            .collect();
+        backups.sort();
+        let excess = backups.len().saturating_sub(BACKUP_LIMIT);
+        for old in backups.drain(..excess) {
+            let _ = fs::remove_file(old);
+        }
+    }
+    fn load(&self, detect: impl FnOnce(&Config) -> Vec<String>, mode: Load) -> Result<Config> {
         let path = self.settings();
         let exists = path.exists();
         let mut recovered = false;
         let mut c: Config = if exists {
-            let bytes = fs::read(&path)?;
-            match std::str::from_utf8(&bytes)
-                .ok()
-                .and_then(|text| toml::from_str(text.trim_start_matches('\u{feff}')).ok())
-            {
+            match self.read_config()? {
                 Some(c) => c,
+                None if mode == Load::Hot => return Err(InvalidConfig.into()),
                 None => {
                     let backup = self.dir.join(format!(
-                        "ayarlar.toml.bozuk-{}",
+                        "{BACKUP_PREFIX}{}",
                         chrono::Utc::now().format("%Y%m%dT%H%M%S%.9fZ")
                     ));
                     fs::rename(&path, backup)?;
+                    self.prune_backups();
                     self.log("Ayarlar okunamadı; yedeklendi");
                     recovered = true;
-                    Config {
+                    let mut c = Config {
                         warnings: vec!["settings_corrupt"],
                         ..Default::default()
-                    }
+                    };
+                    c.select_initial_tray(&detect(&c));
+                    c
                 }
             }
         } else {
@@ -173,7 +239,15 @@ impl Storage {
         };
         c.copilot_gh_kullanici = c.copilot_gh_kullanici.filter(|s| !s.is_empty());
         c.codex_hesap = c.codex_hesap.filter(|s| !s.is_empty());
-        c.meshy_aylik_kredi = c.meshy_aylik_kredi.filter(|n| *n > 0.0 && n.is_finite());
+        if let Some(n) = c.meshy_aylik_kredi
+            && !valid_credit(n)
+        {
+            // 0 is the documented "use the API allowance"; anything else is invalid.
+            if n != 0.0 {
+                c.warnings.push("meshy_credit_invalid");
+            }
+            c.meshy_aylik_kredi = None;
+        }
         if ![2, 5, 10, 15].contains(&c.aralik_dk) {
             c.aralik_dk = 5;
         }
@@ -208,13 +282,18 @@ impl Storage {
         }
         Ok(c)
     }
+    /// Re-reads the settings while the app runs. An unusable file is not touched:
+    /// the error is [`InvalidConfig`] and the caller keeps its last valid settings.
+    pub fn reload_config(&self) -> Result<Config> {
+        self.load(detect_sources, Load::Hot)
+    }
     pub fn config_modified(&self) -> Option<std::time::SystemTime> {
         fs::metadata(self.settings())
             .and_then(|m| m.modified())
             .ok()
     }
     pub fn change_config(&self, change: impl FnOnce(&mut Config)) -> Result<Config> {
-        let mut c = self.load_config()?;
+        let mut c = self.load(detect_sources, Load::Hot)?;
         change(&mut c);
         self.save_config(&c)?;
         Ok(c)
@@ -468,7 +547,7 @@ mod tests {
         );
         let bad = b"aralik_dk = \"five\"";
         fs::write(store.settings(), bad).unwrap();
-        let c = store.load_config_with(|_| unreachable!()).unwrap();
+        let c = store.load_config_with(|_| Vec::new()).unwrap();
         assert_eq!(c.aralik_dk, 5);
         assert!(c.warnings.contains(&"settings_corrupt"));
         let backup = fs::read_dir(&store.dir)
@@ -493,6 +572,131 @@ mod tests {
             fs::remove_file(path).unwrap();
         }
         fs::remove_dir(store.dir).unwrap();
+    }
+    fn temp_store(name: &str) -> Storage {
+        let dir = PathBuf::from("target").join(format!("test-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Storage { dir }
+    }
+    #[test]
+    fn hot_reload_keeps_unusable_file_and_last_settings() {
+        let store = temp_store("hot-reload");
+        let good = "aralik_dk = 10\ntepside = [\"codex\"]\n[[ozel]]\nad = \"Demo\"\nkomut = [\"demo.exe\"]\n";
+        fs::write(store.settings(), good).unwrap();
+        let c = store.load_config_with(|_| unreachable!()).unwrap();
+        assert_eq!(c.aralik_dk, 10);
+        for bad in [
+            b"aralik_dk = \"five\"".to_vec(),
+            b"aralik_dk = 5\n[[ozel".to_vec(),
+            vec![0xff, 0xfe, b'x'],
+            vec![b'#'; CONFIG_LIMIT as usize + 1],
+        ] {
+            fs::write(store.settings(), &bad).unwrap();
+            let err = store.reload_config().unwrap_err();
+            assert!(err.downcast_ref::<InvalidConfig>().is_some());
+            let err = store.change_config(|c| c.bildirimler = false).unwrap_err();
+            assert!(err.downcast_ref::<InvalidConfig>().is_some());
+            // Nothing is moved, rewritten or backed up while running.
+            assert_eq!(fs::read(store.settings()).unwrap(), bad);
+            assert!(
+                !fs::read_dir(&store.dir)
+                    .unwrap()
+                    .flatten()
+                    .any(|e| { e.file_name().to_string_lossy().starts_with(BACKUP_PREFIX) })
+            );
+        }
+        // The user fixes the file: it is loaded again.
+        fs::write(store.settings(), good).unwrap();
+        assert_eq!(store.reload_config().unwrap().aralik_dk, 10);
+        // Backup and defaults happen only at startup (an oversized file counts as unusable).
+        fs::write(store.settings(), vec![b'#'; CONFIG_LIMIT as usize + 1]).unwrap();
+        let c = store.load_config_with(|_| vec!["copilot".into()]).unwrap();
+        assert!(c.warnings.contains(&"settings_corrupt"));
+        assert_eq!(c.tepside, ["copilot"]);
+        assert_eq!(
+            fs::read_dir(&store.dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with(BACKUP_PREFIX))
+                .count(),
+            1
+        );
+        fs::remove_dir_all(store.dir).unwrap();
+    }
+    #[test]
+    fn recovery_uses_initial_tray_selection() {
+        let store = temp_store("recovery-tray");
+        fs::write(store.settings(), "tepside = ").unwrap();
+        let detected = ["meshy", "copilot", "codex", "claude", "antigravity"];
+        let c = store
+            .load_config_with(|_| detected.iter().map(|k| (*k).into()).collect())
+            .unwrap();
+        assert_eq!(c.tepside, ["claude", "codex", "antigravity"]);
+        fs::remove_dir_all(store.dir).unwrap();
+    }
+    #[test]
+    fn only_five_newest_backups_are_kept() {
+        let store = temp_store("backups");
+        for n in 1..=7 {
+            fs::write(
+                store
+                    .dir
+                    .join(format!("{BACKUP_PREFIX}2026010{n}T000000.000000000Z")),
+                b"old",
+            )
+            .unwrap();
+        }
+        fs::write(store.settings(), "aralik_dk = \"x\"").unwrap();
+        store.load_config_with(|_| Vec::new()).unwrap();
+        let mut names: Vec<_> = fs::read_dir(&store.dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(BACKUP_PREFIX))
+            .collect();
+        names.sort();
+        assert_eq!(names.len(), BACKUP_LIMIT);
+        assert!(names[0].contains("20260104"));
+        assert!(names[BACKUP_LIMIT - 1].contains(&chrono::Utc::now().format("%Y").to_string()));
+        assert!(!names.iter().any(|n| n.contains("20260101")));
+        fs::remove_dir_all(store.dir).unwrap();
+    }
+    #[test]
+    fn meshy_allowance_is_limited_and_write_is_safe() {
+        let store = temp_store("meshy-credit");
+        for (value, valid) in [
+            ("1e300", false),
+            ("-5", false),
+            ("2000000000", false),
+            ("inf", false),
+            ("nan", false),
+            ("0", true),
+            ("1200", true),
+            ("1e9", true),
+        ] {
+            fs::write(store.settings(), format!("meshy_aylik_kredi = {value}\n")).unwrap();
+            let c = store.load_config_with(|_| unreachable!()).unwrap();
+            let invalid = c.warnings.contains(&"meshy_credit_invalid");
+            assert_eq!(invalid, !valid && value != "0", "{value}");
+            assert_eq!(
+                c.meshy_aylik_kredi.is_some(),
+                valid && value != "0",
+                "{value}"
+            );
+            // Whatever was read, the written file stays readable.
+            store.save_config(&c).unwrap();
+            let again = store.load_config_with(|_| unreachable!()).unwrap();
+            assert_eq!(again.meshy_aylik_kredi, c.meshy_aylik_kredi);
+            assert!(again.warnings.is_empty());
+        }
+        let c = Config {
+            meshy_aylik_kredi: Some(1e300),
+            ..Default::default()
+        };
+        store.save_config(&c).unwrap();
+        assert!(store.load_config_with(|_| unreachable!()).is_ok());
+        fs::remove_dir_all(store.dir).unwrap();
     }
     #[test]
     fn stable_notification_role_and_hysteresis() {
@@ -617,7 +821,7 @@ mod tests {
         c.select_initial_tray(&detected(&["Demo"]));
         assert_eq!(c.tepside, ["Demo"]);
         c.select_initial_tray(&[]);
-        assert!(c.tepside.is_empty());
+        assert_eq!(c.tepside, ["claude", "codex", "antigravity"]);
         fs::remove_file(store.settings()).unwrap();
         fs::remove_dir(store.dir).unwrap();
     }

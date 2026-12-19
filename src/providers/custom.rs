@@ -26,16 +26,31 @@ impl Provider for Custom {
             .ok_or(Error::Process)
             .and_then(|exe| {
                 let args: Vec<_> = self.config.komut[1..].iter().map(String::as_str).collect();
-                io.run(&exe, &args, &[], Duration::from_secs(30))
+                let names = secret_env_names();
+                let env: Vec<_> = names.iter().map(|n| (n.as_str(), None)).collect();
+                io.run(&exe, &args, &env, Duration::from_secs(30))
             })
             .and_then(|text| parse(self.key(), &text, now));
         result.unwrap_or_else(|e| vec![unknown(self.key(), e)])
     }
 }
+const WINDOW_LIMIT: usize = 10;
+const WARNING_LIMIT: usize = 10;
+const TEXT_LIMIT: usize = 200;
+fn clip(text: &mut String) {
+    if let Some((end, _)) = text.char_indices().nth(TEXT_LIMIT) {
+        text.truncate(end);
+    }
+}
+fn limit_windows(value: &mut Value) {
+    if let Some(windows) = value["windows"].as_array_mut() {
+        windows.truncate(WINDOW_LIMIT);
+    }
+}
 fn parse(key: &str, text: &str, now: Time) -> Result<Vec<Pool>, Error> {
     let value: Value = serde_json::from_str(text).map_err(|_| Error::Invalid)?;
     let object = value.as_object().ok_or(Error::Invalid)?;
-    let map: serde_json::Map<String, Value> = if object.contains_key("windows") {
+    let mut map: serde_json::Map<String, Value> = if object.contains_key("windows") {
         serde_json::Map::from_iter([(key.to_owned(), value)])
     } else {
         object
@@ -53,11 +68,16 @@ fn parse(key: &str, text: &str, now: Time) -> Result<Vec<Pool>, Error> {
     if map.is_empty() {
         return Err(Error::Invalid);
     }
+    map.values_mut().for_each(limit_windows);
     let mut pools = crate::model::parse(&Value::Object(map.clone()).to_string(), now)
         .map_err(|_| Error::Invalid)?
         .pools;
     pools.retain(|p| map.contains_key(&p.key));
     for p in &mut pools {
+        clip(&mut p.plan);
+        p.warnings.truncate(WARNING_LIMIT);
+        p.warnings.iter_mut().for_each(clip);
+        p.windows.iter_mut().for_each(|w| clip(&mut w.name));
         p.observed = Some(
             now - chrono::Duration::seconds(
                 (p.age.unwrap_or(0.0) * 60.0).min(1_000_000_000.0) as i64
@@ -120,6 +140,30 @@ mod tests {
         assert!(pools.iter().all(|p| p.key.starts_with("ozel:Demo:havuz:")));
         let pools = parse("Demo", r#"{"claude":{"windows":[]}}"#, chrono::Utc::now()).unwrap();
         assert_eq!(pools[0].key, "ozel:Demo:havuz:claude");
+    }
+    #[test]
+    fn window_warning_and_text_limits() {
+        let long = "ü".repeat(300);
+        let windows: Vec<_> = (0..15)
+            .map(|n| serde_json::json!({"name": format!("{long}{n}"), "used_percent": 10}))
+            .collect();
+        let warnings = vec![long.clone(); 15];
+        let json = serde_json::json!({"plan": long, "warnings": warnings, "windows": windows});
+        let now = chrono::Utc::now();
+        let pools = parse("example", &json.to_string(), now).unwrap();
+        assert_eq!(pools[0].windows.len(), 10);
+        assert_eq!(pools[0].warnings.len(), 10);
+        assert_eq!(pools[0].plan.chars().count(), 200);
+        assert!(
+            pools[0]
+                .windows
+                .iter()
+                .all(|w| w.name.chars().count() == 200)
+        );
+        assert!(pools[0].warnings.iter().all(|w| w.chars().count() == 200));
+        let nested = serde_json::json!({"a": json}).to_string();
+        let pools = parse("example", &nested, now).unwrap();
+        assert_eq!(pools[0].windows.len(), 10);
     }
     #[test]
     fn both_schemas_and_invalid() {

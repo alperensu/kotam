@@ -14,7 +14,7 @@ Screenshots contain synthetic example data. [Turkish panel screenshot](docs/pane
 
 | Provider | Detection and data source | Minimum refresh |
 | --- | --- | --- |
-| Claude Code | Local installation directory or credential/cache file. Reads `%USERPROFILE%/.claude/.credentials.json` (OAuth access token and subscription type), calls `GET https://api.anthropic.com/api/oauth/usage` with the OAuth beta header. Falls back to `%USERPROFILE%/.claude.json` → `cachedUsageUtilization`. Cache older than 45 minutes is unknown. Kotam never refreshes expired tokens. HTTP 429 delays attempts for 15 minutes and preserves the last valid reading. | 3 min |
+| Claude Code | Local installation directory or credential/cache file. Reads `%USERPROFILE%/.claude/.credentials.json` (OAuth access token and subscription type), calls `GET https://api.anthropic.com/api/oauth/usage` with the OAuth beta header. Falls back to `%USERPROFILE%/.claude.json` → `cachedUsageUtilization`. Cache older than 45 minutes is unknown. Kotam never refreshes expired tokens. HTTP 429 delays attempts according to `Retry-After`, from 15 minutes to 2 hours. While waiting, a fresh `.claude.json` cache is preferred; otherwise the last valid reading is kept for at most 45 minutes. | 3 min |
 | Codex | `$CODEX_HOME` (defaults to `%USERPROFILE%/.codex`) or CodexBar snapshot. Reads `%APPDATA%/CodexBar/codex-accounts/snapshots.json` first, then the newest timestamped core rate-limit event in the 40 most recently modified `sessions/**/*.jsonl` files. No network. Measurements older than 45 minutes are unknown. Multiple CodexBar accounts require selection. | Global interval |
 | Antigravity | `agy.exe` on PATH or `%LOCALAPPDATA%/agy/bin/agy.exe`. Runs `agy -p /usage --output-format json` with a 30-second timeout. Accepts successful quota-command responses with no model turns/tokens. | 5 min |
 | GitHub Copilot | `gh.exe` on PATH. Runs `gh api copilot_internal/user --hostname github.com` through the active GitHub CLI account or configured account. Reads premium request counts, reset date and plan. Total timeout is 20 seconds. | 10 min |
@@ -42,11 +42,11 @@ Settings, quota-only history (retained for seven days), notification state and l
 
 ## Security
 
-The settings file can execute commands through custom providers. Child processes inherit your user environment. Add only commands you trust. HTTP requests to Claude and Meshy use direct TLS connections and do not inherit environment proxy settings.
+The settings file can execute commands through custom providers. Child processes inherit your user environment, except that `MESHY_API_KEY`, `GH_TOKEN`, `GITHUB_TOKEN`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and every variable whose name ends in `_TOKEN`, `_API_KEY` or `_SECRET` are removed from the environment of custom commands and of `agy`. Add only commands you trust. HTTP requests to Claude and Meshy use direct TLS connections and do not inherit environment proxy settings.
 
 ## Settings
 
-`%APPDATA%/Kotam/ayarlar.toml` is created on first launch with all settings and English comments. Menu changes retain the documented settings and comments. Manual edits take effect at the next refresh. The GUI supports Turkish and English. The settings keys retain their Turkish names.
+`%APPDATA%/Kotam/ayarlar.toml` is created on first launch with all settings and English comments. Menu changes retain the documented settings and comments. Manual edits take effect at the next refresh. If a manual edit leaves the file unreadable while Kotam is running, the last valid settings stay in use and one tray notification is shown; the file is not moved or rewritten. At startup an unreadable file (or one larger than 1 MiB) is backed up as `ayarlar.toml.bozuk-*` (the newest five backups are kept) and defaults are written. The GUI supports Turkish and English. The settings keys retain their Turkish names.
 
 | Key | Meaning |
 | --- | --- |

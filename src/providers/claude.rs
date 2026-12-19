@@ -58,6 +58,7 @@ impl Claude {
     }
     fn read_one(&mut self, io: &dyn Io, now: Time) -> Pool {
         if self.retry_at.is_some_and(|t| t > now) {
+            self.adopt_fresh_cache(now, &Oauth::default());
             return self.rate_limited(now);
         }
         let creds: Credentials = read_json(&self.credentials).unwrap_or_default();
@@ -75,12 +76,7 @@ impl Claude {
                     _ => 900,
                 };
                 self.retry_at = Some(now + chrono::Duration::seconds(seconds as i64));
-                if self.last.is_none() {
-                    let cached = self.cached(now, oauth);
-                    if cached.narrowest(now).is_some() {
-                        self.last = Some(cached);
-                    }
-                }
+                self.adopt_fresh_cache(now, oauth);
                 self.rate_limited(now)
             }
             Err(error) => {
@@ -91,6 +87,27 @@ impl Claude {
                 });
                 pool
             }
+        }
+    }
+    // While rate limited, a fresh `~/.claude.json` cache (written by a running Claude
+    // Code) is preferred over a bounded (45 min) older live reading: the newer
+    // measurement wins, a stale reading never does.
+    fn adopt_fresh_cache(&mut self, now: Time, oauth: &Oauth) {
+        let mut cached = self.cached(now, oauth);
+        if cached.narrowest(now).is_none() {
+            return;
+        }
+        if cached.plan.is_empty()
+            && let Some(last) = &self.last
+        {
+            cached.plan.clone_from(&last.plan);
+        }
+        let newer = self
+            .last
+            .as_ref()
+            .is_none_or(|last| last.observed.is_none_or(|t| cached.observed > Some(t)));
+        if newer {
+            self.last = Some(cached);
         }
     }
     fn cached(&self, now: Time, oauth: &Oauth) -> Pool {
@@ -248,6 +265,44 @@ mod tests {
         assert_eq!(source.retry_at, Some(later + chrono::Duration::hours(2)));
         let stale = source.read_one(&fake, later + chrono::Duration::minutes(46));
         assert!(stale.windows.iter().all(|w| w.unknown));
+    }
+    #[test]
+    fn rate_limited_prefers_fresh_cache_over_stale_last() {
+        use super::super::fixtures::{Fake as ReplyIo, Reply};
+        let mut source = fixture();
+        source.cache = "tests/ornekler/claude-cache.json".into();
+        let cache: Value = read_json(&source.cache).unwrap();
+        let stamp = epoch(
+            cache["cachedUsageUtilization"]["fetchedAtMs"]
+                .as_f64()
+                .unwrap()
+                / 1000.0,
+        )
+        .unwrap();
+        let at = stamp + chrono::Duration::minutes(2);
+        let mut old = parse_usage(&serde_json::json!({"five_hour":{"utilization":90}}));
+        old.observed = Some(at - chrono::Duration::minutes(50));
+        old.plan = "Max".into();
+        source.last = Some(old);
+        let fake = ReplyIo::new([Reply::Http {
+            url: "https://api.anthropic.com/api/oauth/usage",
+            result: Err(Error::RateLimited(Some(30))),
+        }]);
+        let pool = source.read_one(&fake, at);
+        assert_eq!(pool.windows[0].left(at), Some(78.0));
+        assert_eq!(pool.plan, "Max");
+        // A stale cache must not replace a fresh live reading.
+        let later = at + chrono::Duration::minutes(50);
+        let mut fresh = parse_usage(&serde_json::json!({"five_hour":{"utilization":10}}));
+        fresh.observed = Some(later - chrono::Duration::minutes(1));
+        source.last = Some(fresh);
+        source.retry_at = None;
+        let fake = ReplyIo::new([Reply::Http {
+            url: "https://api.anthropic.com/api/oauth/usage",
+            result: Err(Error::RateLimited(Some(30))),
+        }]);
+        let pool = source.read_one(&fake, later);
+        assert_eq!(pool.windows[0].left(later), Some(90.0));
     }
     #[test]
     fn backoff_without_cache() {

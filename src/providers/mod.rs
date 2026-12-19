@@ -45,7 +45,9 @@ impl std::fmt::Display for Error {
 pub trait Io: Send + Sync {
     fn get(&self, url: &str, headers: &[(&str, &str)], timeout: Duration) -> Result<Value, Error>;
     fn run_agy(&self, program: &Path, args: &[&str], timeout: Duration) -> Result<String, Error> {
-        self.run(program, args, &[], timeout)
+        let names = secret_env_names();
+        let env: Vec<_> = names.iter().map(|n| (n.as_str(), None)).collect();
+        self.run(program, args, &env, timeout)
     }
     fn run(
         &self,
@@ -92,7 +94,9 @@ impl Io for NativeIo {
         serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)
     }
     fn run_agy(&self, program: &Path, args: &[&str], timeout: Duration) -> Result<String, Error> {
-        crate::fetch::run_command(program, args, &[], timeout, true)
+        let names = secret_env_names();
+        let env: Vec<_> = names.iter().map(|n| (n.as_str(), None)).collect();
+        crate::fetch::run_command(program, args, &env, timeout, true)
     }
     fn run(
         &self,
@@ -103,6 +107,32 @@ impl Io for NativeIo {
     ) -> Result<String, Error> {
         crate::fetch::run_command(program, args, env, timeout, false)
     }
+}
+
+// Environment variables that must not reach custom commands or `agy`.
+fn is_secret_env(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    [
+        "MESHY_API_KEY",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+    ]
+    .contains(&name.as_str())
+        || ["_TOKEN", "_API_KEY", "_SECRET"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+}
+// Names of the variables of this process that are removed from child environments.
+pub fn secret_env_names() -> Vec<String> {
+    secret_names(std::env::vars_os().map(|(name, _)| name))
+}
+fn secret_names(names: impl Iterator<Item = OsString>) -> Vec<String> {
+    names
+        .filter_map(|name| name.into_string().ok())
+        .filter(|name| is_secret_env(name))
+        .collect()
 }
 
 pub trait Provider: Send {
@@ -359,6 +389,29 @@ mod fixtures {
             std::fs::write(root.join(name), b"fake executable, never run").unwrap();
         }
         root
+    }
+    #[test]
+    fn secret_environment_names() {
+        for name in [
+            "MESHY_API_KEY",
+            "gh_token",
+            "GITHUB_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "NPM_TOKEN",
+            "My_Service_Api_Key",
+            "AWS_SECRET",
+        ] {
+            assert!(is_secret_env(name), "{name}");
+        }
+        for name in ["PATH", "TOKEN_DIR", "API_KEYS", "SECRETARY", "USERPROFILE"] {
+            assert!(!is_secret_env(name), "{name}");
+        }
+        let names = ["Path", "KOTAM_X_SECRET", "GITHUB_TOKEN", "HOME"].map(OsString::from);
+        assert_eq!(
+            secret_names(names.into_iter()),
+            ["KOTAM_X_SECRET", "GITHUB_TOKEN"]
+        );
     }
     #[test]
     fn json_size_limit() {

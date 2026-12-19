@@ -88,6 +88,14 @@ pub fn t(key: &str) -> &'static str {
             "Ayarlar okunamadı; bozuk dosya yedeklendi, varsayılanlar kullanılıyor.",
             "Settings could not be read; backed up the invalid file and using defaults.",
         ),
+        "settings_reload_failed" => (
+            "Ayarlar okunamadı; son geçerli ayarlar kullanılıyor. Dosyayı düzeltince yeniden yüklenir.",
+            "Settings could not be read; using the last valid settings. They reload once the file is fixed.",
+        ),
+        "meshy_credit_invalid" => (
+            "meshy_aylik_kredi 0 ile 1 000 000 000 arasında olmalı; yok sayıldı.",
+            "meshy_aylik_kredi must be above 0 and at most 1,000,000,000; it was ignored.",
+        ),
         "empty_custom" => (
             "Boş adlı özel sağlayıcı reddedildi.",
             "Custom provider with an empty name was rejected.",
@@ -426,6 +434,18 @@ pub fn tooltip(pool: &Pool, now: Time, initial: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn config_warning_texts_exist() {
+        for key in [
+            "settings_corrupt",
+            "settings_reload_failed",
+            "meshy_credit_invalid",
+            "empty_custom",
+            "custom_limit",
+        ] {
+            assert!(!t(key).is_empty(), "{key}");
+        }
+    }
     #[test]
     fn language_and_formats() {
         assert_eq!(select("otomatik", 0x041f), Lang::Tr);

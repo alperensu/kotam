@@ -149,6 +149,28 @@ pub fn run_command(
 mod tests {
     use super::*;
     #[test]
+    fn environment_variables_can_be_removed_for_the_child() {
+        let program = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap())
+            .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        let run = |env: &[(&str, Option<&str>)]| {
+            run_command(
+                &program,
+                &[
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "[Console]::Write($env:OS)",
+                ],
+                env,
+                Duration::from_secs(15),
+                false,
+            )
+            .unwrap()
+        };
+        assert_eq!(run(&[]), "Windows_NT");
+        assert_eq!(run(&[("OS", None)]), "");
+    }
+    #[test]
     fn suspended_command_output_limits_and_exit_status() {
         let program = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap())
             .join("System32/WindowsPowerShell/v1.0/powershell.exe");

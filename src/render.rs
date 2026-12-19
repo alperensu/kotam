@@ -177,24 +177,9 @@ pub fn icon(fonts: &mut Fonts, p: &Pool, now: Time, initial: bool, size: u32) ->
     let mut pm = Pixmap::new(size, size).unwrap();
     let n = size as f32;
     round(&mut pm, (0.0, 0.0, n, n), 2.0, CANVAS, 1.0);
-    if p.key == "kotam" {
-        round(
-            &mut pm,
-            (n * 0.15, n * 0.38, n * 0.7, n * 0.24),
-            2.0,
-            RAISED,
-            1.0,
-        );
-        round(
-            &mut pm,
-            (n * 0.15, n * 0.38, n * 0.42, n * 0.24),
-            2.0,
-            OK,
-            1.0,
-        );
-        round(&mut pm, (n * 0.5, n * 0.29, 1.0, n * 0.42), 0.0, TEXT, 1.0);
-        return pm;
-    }
+    // The empty-state icon (nothing detected) is a single gray "…".
+    let empty_state = p.key == "kotam";
+    let initial = initial || empty_state;
     let left = p.narrowest(now).and_then(|w| w.left(now));
     let credit_balance = p
         .windows
@@ -211,7 +196,7 @@ pub fn icon(fonts: &mut Fonts, p: &Pool, now: Time, initial: bool, size: u32) ->
     } else {
         status(left)
     };
-    if !initial && left == Some(100.0) {
+    if !initial && (unlimited || left == Some(100.0)) {
         let r = n * 0.29;
         if let Some(path) = PathBuilder::from_circle(n / 2.0, n / 2.0 + 1.0, r) {
             pm.stroke_path(
@@ -228,8 +213,6 @@ pub fn icon(fonts: &mut Fonts, p: &Pool, now: Time, initial: bool, size: u32) ->
     } else {
         let label = if initial {
             "…".into()
-        } else if unlimited {
-            i18n::t("unlimited").into()
         } else if let Some(balance) = credit_balance {
             credit_icon_label(balance)
         } else {
@@ -255,6 +238,9 @@ pub fn icon(fonts: &mut Fonts, p: &Pool, now: Time, initial: bool, size: u32) ->
         );
     }
     let d = if size <= 20 { 3.0 } else { 4.0 };
+    if empty_state {
+        return pm;
+    }
     if let Some(path) = PathBuilder::from_circle(n - d / 2.0 - 1.0, d / 2.0 + 1.0, d / 2.0) {
         pm.fill_path(
             &path,
@@ -472,14 +458,14 @@ impl Draw<'_> {
             }
         }
         let trend = storage::trend(history, &p.key, now);
-        if trend.iter().filter(|(_, v)| v.is_some()).count() >= 2 {
+        if trend_drawable(&trend) {
             y += 12.0;
             self.text(i18n::t("trend"), 28.0, y, 12.0, 400.0, FAINT);
             y += 16.0;
             self.graph(&trend, y);
             let current = p.narrowest(now).and_then(|w| w.left(now));
             self.right(
-                &current.map_or_else(|| i18n::t("unlimited").into(), i18n::tooltip_percent),
+                &trend_current_label(current),
                 352.0,
                 y + 5.0,
                 12.0,
@@ -532,6 +518,24 @@ impl Draw<'_> {
         y = self.wrap(i18n::t("legend"), 16.0, y, 348.0, FAINT);
         y + 16.0
     }
+}
+/// The 24-hour line is drawn only once known points cover at least two hours;
+/// a few minutes of history would render as a stray dash at the right edge.
+fn trend_drawable(trend: &[(f64, Option<f64>)]) -> bool {
+    let known: Vec<f64> = trend
+        .iter()
+        .filter(|(_, v)| v.is_some())
+        .map(|(x, _)| *x)
+        .collect();
+    match (known.first(), known.last()) {
+        (Some(first), Some(last)) => known.len() >= 3 && last - first >= 2.0 / 24.0,
+        _ => false,
+    }
+}
+
+// An unknown current value is "?", never "Unlimited".
+fn trend_current_label(current: Option<f64>) -> String {
+    current.map_or_else(|| "?".into(), i18n::tooltip_percent)
 }
 fn bar_fraction(left: f64) -> f32 {
     (left / 100.0).clamp(0.0, 1.0) as f32
@@ -671,6 +675,69 @@ mod tests {
         };
         assert_eq!(bar_fraction(w.left(now).unwrap()), 0.6);
         assert_eq!(marker_fraction(&w, now), Some(0.8));
+    }
+    #[test]
+    fn short_history_hides_the_trend_line() {
+        let hour = 1.0 / 24.0;
+        let short = [
+            (1.0 - hour, Some(50.0)),
+            (1.0 - hour / 2.0, Some(49.0)),
+            (1.0, Some(48.0)),
+        ];
+        assert!(!trend_drawable(&short));
+        let long = [
+            (1.0 - 3.0 * hour, Some(60.0)),
+            (1.0 - hour, None),
+            (1.0 - hour / 2.0, Some(55.0)),
+            (1.0, Some(50.0)),
+        ];
+        assert!(trend_drawable(&long));
+        assert!(!trend_drawable(&[(0.0, Some(1.0)), (1.0, Some(2.0))]));
+    }
+
+    #[test]
+    fn unknown_trend_value_is_a_question_mark() {
+        assert_eq!(trend_current_label(None), "?");
+        assert_ne!(trend_current_label(None), i18n::t("unlimited"));
+        assert!(trend_current_label(Some(40.0)).contains("40"));
+    }
+    fn pixel(pm: &Pixmap, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * pm.width() + x) * 4) as usize;
+        pm.data()[i..i + 4].try_into().unwrap()
+    }
+    #[test]
+    fn unlimited_icon_is_a_filled_ring_and_empty_state_is_gray_dots() {
+        let mut fonts = Fonts::load().unwrap();
+        let now: Time = "2026-12-19T20:00:00Z".parse().unwrap();
+        let pool = Pool {
+            key: "copilot".into(),
+            windows: vec![model::Window {
+                name: "premium".into(),
+                unlimited: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let pm = icon(&mut fonts, &pool, now, false, 32);
+        // Top of the ring is in the "ok" color, the center is empty (no text).
+        let top = pixel(&pm, 16, 8);
+        assert!(
+            (0..3).all(|k| top[k].abs_diff(OK[k]) <= 4),
+            "ring pixel {top:?}"
+        );
+        assert_eq!(&pixel(&pm, 16, 17)[..3], &CANVAS[..]);
+        let empty = Pool {
+            key: "kotam".into(),
+            ..Default::default()
+        };
+        let pm = icon(&mut fonts, &empty, now, false, 32);
+        // Only gray: no provider dot and nothing colored.
+        assert!(
+            pm.data()
+                .chunks(4)
+                .all(|p| p[3] == 0 || (p[0].abs_diff(p[1]) <= 4 && p[1].abs_diff(p[2]) <= 4))
+        );
+        assert!(pm.data().chunks(4).any(|p| p[3] == 255 && p[0] >= 40));
     }
     #[test]
     fn credit_balance_icon_labels() {

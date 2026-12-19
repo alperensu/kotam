@@ -14,7 +14,7 @@ Ekran görüntülerindeki ölçümler ve geçmiş tamamen sahte örnek verilerdi
 
 | Sağlayıcı | Algılama ve veri kaynağı | En kısa yenileme |
 | --- | --- | --- |
-| Claude Code | Yerel kurulum dizini veya kimlik/önbellek dosyası. `%USERPROFILE%/.claude/.credentials.json` içindeki OAuth belirtecini ve abonelik türünü okur; OAuth beta başlığıyla `GET https://api.anthropic.com/api/oauth/usage` çağırır. Yedek kaynak `%USERPROFILE%/.claude.json` → `cachedUsageUtilization`. 45 dakikayı aşan önbellek bilinmiyor sayılır. Süresi dolan belirteci yenilemez. HTTP 429 denemeleri 15 dakika erteler ve son geçerli ölçümü korur. | 3 dk |
+| Claude Code | Yerel kurulum dizini veya kimlik/önbellek dosyası. `%USERPROFILE%/.claude/.credentials.json` içindeki OAuth belirtecini ve abonelik türünü okur; OAuth beta başlığıyla `GET https://api.anthropic.com/api/oauth/usage` çağırır. Yedek kaynak `%USERPROFILE%/.claude.json` → `cachedUsageUtilization`. 45 dakikayı aşan önbellek bilinmiyor sayılır. Süresi dolan belirteci yenilemez. HTTP 429 denemeleri `Retry-After` değerine göre 15 dakika ile 2 saat arasında erteler. Beklerken taze bir `.claude.json` önbelleği tercih edilir; yoksa son geçerli ölçüm en çok 45 dakika korunur. | 3 dk |
 | Codex | `$CODEX_HOME` (varsayılan `%USERPROFILE%/.codex`) veya CodexBar anlık görüntüsü. Önce `%APPDATA%/CodexBar/codex-accounts/snapshots.json`, sonra son değiştirilmiş 40 `sessions/**/*.jsonl` dosyasındaki en yeni tarihli ana limit olayı. Ağ çağrısı yok. 45 dakikayı aşan ölçümler bilinmiyor sayılır. Birden fazla CodexBar hesabı varsa seçim gerekir. | Genel aralık |
 | Antigravity | PATH'te veya `%LOCALAPPDATA%/agy/bin/agy.exe` konumunda agy. `agy -p /usage --output-format json` komutunu 30 saniye zaman aşımıyla çalıştırır. Model turu/belirteci tüketmeyen başarılı limit komutu yanıtlarını kabul eder. | 5 dk |
 | GitHub Copilot | PATH'te `gh.exe`. Etkin veya ayarlanan GitHub CLI hesabıyla `gh api copilot_internal/user --hostname github.com` çağırır; premium istek hakkı, kalan, sıfırlanma tarihi ve planı okur. Toplam zaman aşımı 20 saniyedir. | 10 dk |
@@ -42,11 +42,11 @@ Ayarlar, limit ölçümlerinin yedi günlük geçmişi, bildirim durumu ve günl
 
 ## Güvenlik
 
-Ayar dosyası özel sağlayıcılar aracılığıyla komut çalıştırabilir. Alt süreçler kullanıcı ortamını devralır. Yalnız güvendiğiniz komutları ekleyin. Claude ve Meshy HTTP istekleri doğrudan TLS bağlantısı kullanır; ortam vekil sunucu ayarları devralınmaz.
+Ayar dosyası özel sağlayıcılar aracılığıyla komut çalıştırabilir. Alt süreçler kullanıcı ortamını devralır; yalnız `MESHY_API_KEY`, `GH_TOKEN`, `GITHUB_TOKEN`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` ile adı `_TOKEN`, `_API_KEY` veya `_SECRET` ile biten tüm değişkenler özel komutların ve `agy`'nin ortamından çıkarılır. Yalnız güvendiğiniz komutları ekleyin. Claude ve Meshy HTTP istekleri doğrudan TLS bağlantısı kullanır; ortam vekil sunucu ayarları devralınmaz.
 
 ## Ayarlar
 
-`%APPDATA%/Kotam/ayarlar.toml` ilk açılışta tüm ayarları ve İngilizce yorumlarıyla oluşturulur. Menüden yapılan değişikliklerde belgelenmiş ayarlar ve yorumlar korunur. Elle yapılan değişiklikler sonraki yenilemede uygulanır. Arayüz Türkçe ve İngilizcedir. Ayar anahtarları Türkçe olarak korunmuştur.
+`%APPDATA%/Kotam/ayarlar.toml` ilk açılışta tüm ayarları ve İngilizce yorumlarıyla oluşturulur. Menüden yapılan değişikliklerde belgelenmiş ayarlar ve yorumlar korunur. Elle yapılan değişiklikler sonraki yenilemede uygulanır. Kotam çalışırken elle düzenleme dosyayı okunamaz bırakırsa son geçerli ayarlar kullanılmaya devam eder ve bir tepsi bildirimi gösterilir; dosya taşınmaz veya yeniden yazılmaz. Başlangıçta okunamayan (veya 1 MiB'tan büyük) dosya `ayarlar.toml.bozuk-*` olarak yedeklenir (en yeni beş yedek tutulur) ve varsayılanlar yazılır. Arayüz Türkçe ve İngilizcedir. Ayar anahtarları Türkçe olarak korunmuştur.
 
 | Anahtar | Anlamı |
 | --- | --- |

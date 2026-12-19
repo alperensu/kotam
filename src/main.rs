@@ -19,19 +19,20 @@ use std::{
     sync::mpsc::{self, Sender},
     time::Instant,
 };
-use storage::{Config, History, Notices, Storage};
+use storage::{Config, History, InvalidConfig, Notices, Storage};
 use tray_icon::{
     Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
     menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu},
 };
 use windows::{
     Win32::{
-        Foundation::{LPARAM, POINT, WPARAM},
+        Foundation::{HWND, LPARAM, POINT, WPARAM},
         System::Threading::GetCurrentThreadId,
         UI::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
             Shell::{
-                NIF_GUID, NIF_INFO, NIIF_INFO, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
+                NIF_GUID, NIF_INFO, NIIF_INFO, NIM_MODIFY, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER,
+                Shell_NotifyIconGetRect, Shell_NotifyIconW,
             },
             WindowsAndMessaging::*,
         },
@@ -218,6 +219,8 @@ fn guid_for(path: &std::path::Path, key: &str) -> u128 {
 fn guid(key: &str) -> Option<u128> {
     Some(guid_for(&std::env::current_exe().ok()?, key))
 }
+// Modal box: only for fatal errors while starting. It blocks the message loop,
+// so notifications and settings warnings use tray balloons instead.
 fn message_box(message: &str) {
     let wide: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
     unsafe {
@@ -236,19 +239,38 @@ fn cursor() -> POINT {
     }
     p
 }
-fn balloon(tray: &TrayIcon, key: &str, message: &str) {
-    let Some(guid) = guid(key) else {
-        message_box(message);
-        return;
-    };
+// `tray-icon` does not expose the numeric id of an icon registered without a GUID;
+// it is found by asking the shell which id belongs to the icon's window.
+fn legacy_icon_id(hwnd: HWND) -> Option<u32> {
+    (1..=4096).find(|&id| {
+        let identifier = NOTIFYICONIDENTIFIER {
+            cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
+            hWnd: hwnd,
+            uID: id,
+            ..Default::default()
+        };
+        unsafe { Shell_NotifyIconGetRect(&identifier).is_ok() }
+    })
+}
+// Shows a tray balloon through `tray`; `guid_key` is set when the icon was
+// registered with the GUID of that key.
+fn balloon(tray: &TrayIcon, guid_key: Option<&str>, message: &str) -> bool {
+    let hwnd = sys::tray_hwnd(tray);
     let mut n = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-        hWnd: sys::tray_hwnd(tray),
-        uFlags: NIF_GUID | NIF_INFO,
-        guidItem: GUID::from_u128(guid),
+        hWnd: hwnd,
+        uFlags: NIF_INFO,
         dwInfoFlags: NIIF_INFO,
         ..Default::default()
     };
+    if let Some(id) = guid_key.and_then(guid) {
+        n.uFlags |= NIF_GUID;
+        n.guidItem = GUID::from_u128(id);
+    } else if let Some(id) = legacy_icon_id(hwnd) {
+        n.uID = id;
+    } else {
+        return false;
+    }
     for (dst, src) in n.szInfoTitle.iter_mut().zip("Kotam".encode_utf16()) {
         *dst = src;
     }
@@ -259,10 +281,27 @@ fn balloon(tray: &TrayIcon, key: &str, message: &str) {
     {
         *dst = src;
     }
-    unsafe {
-        if !Shell_NotifyIconW(NIM_MODIFY, &n).as_bool() {
-            message_box(message);
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &n).as_bool() }
+}
+/// Configuration warnings that were not shown yet (a changed set shows only the new ones).
+fn pending_warnings(shown: &[&'static str], current: &[&'static str]) -> Vec<&'static str> {
+    let mut pending = Vec::new();
+    for warning in current {
+        if !shown.contains(warning) && !pending.contains(warning) {
+            pending.push(*warning);
         }
+    }
+    pending
+}
+const ICON_GRACE: std::time::Duration = std::time::Duration::from_secs(120);
+const GUID_GRACE: std::time::Duration = std::time::Duration::from_secs(20);
+/// True when no tray icon has been installed for `ICON_GRACE`.
+fn icons_lost(since: &mut Option<Instant>, visible: bool, now: Instant) -> bool {
+    if visible {
+        *since = None;
+        false
+    } else {
+        now.duration_since(*since.get_or_insert(now)) >= ICON_GRACE
     }
 }
 struct App {
@@ -272,6 +311,13 @@ struct App {
     menus: Menus,
     icons: BTreeMap<String, TrayIcon>,
     guid_icons: HashSet<String>,
+    // Icons whose GUID registration failed; they are created without a GUID.
+    no_guid: HashSet<String>,
+    // First time an icon was seen without a shell registration.
+    icon_pending: BTreeMap<String, Instant>,
+    no_icon_since: Option<Instant>,
+    failed: bool,
+    shown_warnings: Vec<&'static str>,
     config_modified: Option<std::time::SystemTime>,
     next_source_id: u64,
     snapshot: Snapshot,
@@ -389,16 +435,35 @@ impl App {
     }
     fn sync_icons(&mut self) {
         let keys = tray_keys(&self.config, &self.snapshot);
-        self.icons.retain(|key, icon| {
-            let keep = keys.contains(key);
-            if keep && icon.rect().is_none() {
-                self.store
-                    .log("Tepsi simgesi kaydı kayboldu; yeniden deneniyor");
-                return false;
-            }
-            keep
-        });
+        self.icons.retain(|key, _| keys.contains(key));
         self.guid_icons.retain(|key| self.icons.contains_key(key));
+        self.icon_pending
+            .retain(|key, _| self.icons.contains_key(key));
+        // An icon without a shell registration is kept: `tray-icon` registers it again
+        // on TaskbarCreated, and the next round checks again. Only a GUID registration
+        // that stays rejected is replaced by one without a GUID.
+        let mut rejected = Vec::new();
+        for (key, icon) in &self.icons {
+            if icon.rect().is_some() {
+                self.icon_pending.remove(key);
+            } else {
+                let since = *self
+                    .icon_pending
+                    .entry(key.clone())
+                    .or_insert_with(Instant::now);
+                if self.guid_icons.contains(key) && since.elapsed() >= GUID_GRACE {
+                    rejected.push(key.clone());
+                }
+            }
+        }
+        for key in rejected {
+            self.store
+                .log("GUID ile tepsi simgesi kaydedilemedi; GUID olmadan yeniden denenecek");
+            self.icons.remove(&key);
+            self.guid_icons.remove(&key);
+            self.icon_pending.remove(&key);
+            self.no_guid.insert(key);
+        }
         for (key, item) in &self.menus.pools {
             let detected = self.snapshot.pools.iter().any(|p| &p.key == key);
             item.set_enabled(detected);
@@ -448,47 +513,63 @@ impl App {
                     .with_icon(icon)
                     .with_tooltip(tip.clone())
             };
-            if let Some(id) = guid(key) {
+            if !self.no_guid.contains(key)
+                && let Some(id) = guid(key)
+            {
                 match builder(icon).with_guid(id).build() {
-                    Ok(tray) if tray.rect().is_some() => {
+                    Ok(tray) => {
                         self.guid_icons.insert(key.clone());
                         self.icons.insert(key.clone(), tray);
                         continue;
                     }
-                    _ => self
+                    Err(_) => self
                         .store
                         .log("GUID ile tepsi simgesi eklenemedi; GUID olmadan yeniden deneniyor"),
                 }
             }
             if let Ok(icon) = Icon::from_rgba(rgba, size, size) {
                 match builder(icon).build() {
-                    Ok(tray) if tray.rect().is_some() => {
+                    Ok(tray) => {
                         self.icons.insert(key.clone(), tray);
                     }
-                    _ => self.store.log("Tepsi simgesi oluşturulamadı"),
+                    Err(_) => self.store.log("Tepsi simgesi oluşturulamadı"),
                 }
             }
         }
-        if self.icons.is_empty() {
+        let visible = self.icons.values().any(|i| i.rect().is_some());
+        if icons_lost(&mut self.no_icon_since, visible, Instant::now()) {
             self.store
-                .log("Hiçbir tepsi simgesi eklenemedi; uygulama kapanıyor");
-            message_box("Tepsi simgesi eklenemedi. / Could not add a tray icon.");
+                .log("2 dakikadır hiçbir tepsi simgesi kurulamadı; uygulama kapanıyor");
+            self.failed = true;
             unsafe {
                 PostQuitMessage(1);
             }
         }
     }
-    fn notify_config(&self) {
-        for warning in &self.config.warnings {
-            let text = i18n::t(warning);
-            if let Some((key, tray)) = self
-                .icons
-                .iter()
-                .find(|(key, _)| self.guid_icons.contains(*key))
-            {
-                balloon(tray, key, text);
-            } else {
-                message_box(text);
+    // Shows a balloon through a tray icon that the shell knows, preferring one
+    // registered with its GUID. Returns false when nothing could be shown.
+    fn notify(&self, message: &str) -> bool {
+        let icons = || self.icons.iter().filter(|(_, icon)| icon.rect().is_some());
+        let Some((key, tray)) = icons()
+            .find(|(key, _)| self.guid_icons.contains(*key))
+            .or_else(|| icons().next())
+        else {
+            return false;
+        };
+        balloon(
+            tray,
+            self.guid_icons.contains(key).then_some(key.as_str()),
+            message,
+        )
+    }
+    // Warnings are shown once per change of the warning set; one that could not be
+    // shown yet (no tray icon) is retried later.
+    fn notify_config(&mut self) {
+        let current = self.config.warnings.clone();
+        self.shown_warnings.retain(|w| current.contains(w));
+        for warning in pending_warnings(&self.shown_warnings, &current) {
+            if self.notify(i18n::t(warning)) {
+                self.shown_warnings.push(warning);
             }
         }
     }
@@ -543,10 +624,23 @@ impl App {
         self.redraw();
     }
     fn reload_config(&mut self) {
-        if self.store.config_modified() != self.config_modified {
-            match self.store.load_config() {
-                Ok(c) => self.update_config(c),
-                Err(_) => self.store.log("Ayarlar yeniden yüklenemedi"),
+        let modified = self.store.config_modified();
+        if modified == self.config_modified {
+            return;
+        }
+        match self.store.reload_config() {
+            Ok(c) => self.update_config(c),
+            Err(e) => {
+                // Keep the last valid settings; the file is left as the user wrote it
+                // and this version of it is reported only once.
+                self.config_modified = modified;
+                if e.downcast_ref::<InvalidConfig>().is_some() {
+                    self.store
+                        .log("Ayarlar okunamadı; son geçerli ayarlar kullanılıyor");
+                    self.notify(i18n::t("settings_reload_failed"));
+                } else {
+                    self.store.log("Ayarlar yeniden yüklenemedi");
+                }
             }
         }
     }
@@ -695,14 +789,8 @@ impl App {
             self.pending_notices.clear();
         }
         if let Some(message) = self.pending_notices.pop_front() {
-            if let Some((key, icon)) = self
-                .icons
-                .iter()
-                .find(|(key, _)| self.guid_icons.contains(*key))
-            {
-                balloon(icon, key, &message);
-            } else {
-                message_box(&message);
+            if !self.notify(&message) {
+                self.store.log("Bildirim gösterilemedi");
             }
             if self.notice_timer == 0 {
                 self.notice_timer = unsafe { SetTimer(None, 0, 10_000, None) };
@@ -829,9 +917,14 @@ impl App {
                 self.update_config(c);
                 self.refresh();
             }
-            Err(_) => {
+            Err(e) => {
                 if previous_autostart != sys::autostart_enabled() {
                     let _ = sys::set_autostart(previous_autostart);
+                }
+                if e.downcast_ref::<InvalidConfig>().is_some() {
+                    // The file on disk is unusable: it is not overwritten.
+                    self.config_modified = self.store.config_modified();
+                    self.notify(i18n::t("settings_reload_failed"));
                 }
                 self.store.log("Ayarlar kaydedilemedi");
                 self.menus.sync(&self.config);
@@ -848,6 +941,7 @@ impl App {
             self.last_prune = now.date_naive();
         }
         self.sync_icons();
+        self.notify_config();
         self.redraw();
     }
 }
@@ -926,6 +1020,11 @@ fn run() -> Result<()> {
         menus,
         icons: BTreeMap::new(),
         guid_icons: HashSet::new(),
+        no_guid: HashSet::new(),
+        icon_pending: BTreeMap::new(),
+        no_icon_since: None,
+        failed: false,
+        shown_warnings: Vec::new(),
         config_modified,
         next_source_id,
         snapshot: Snapshot::default(),
@@ -990,7 +1089,7 @@ fn run() -> Result<()> {
             let _ = KillTimer(None, app.notice_timer);
         }
     }
-    anyhow::ensure!(!app.icons.is_empty(), "Tepsi simgesi eklenemedi");
+    anyhow::ensure!(!app.failed, "Tepsi simgesi eklenemedi");
     Ok(())
 }
 fn live_args(args: &[std::ffi::OsString]) -> Result<(PathBuf, Option<&str>)> {
@@ -1189,6 +1288,28 @@ mod tests {
             guid_for(path, "codex"),
             guid_for(std::path::Path::new(r"C:\Downloads\kotam.exe"), "codex")
         );
+    }
+    #[test]
+    fn warnings_are_shown_only_when_the_set_changes() {
+        assert_eq!(pending_warnings(&[], &["a", "b"]), ["a", "b"]);
+        assert!(pending_warnings(&["a", "b"], &["a", "b"]).is_empty());
+        assert!(pending_warnings(&["a", "b"], &["b"]).is_empty());
+        assert_eq!(pending_warnings(&["a", "b"], &["a", "c"]), ["c"]);
+        assert_eq!(pending_warnings(&[], &["a", "a"]), ["a"]);
+    }
+    #[test]
+    fn app_quits_only_after_two_minutes_without_any_icon() {
+        let start = Instant::now();
+        let mut since = None;
+        assert!(!icons_lost(&mut since, false, start));
+        assert!(!icons_lost(&mut since, false, start + ICON_GRACE / 2));
+        // An icon appears (for example after TaskbarCreated): the countdown restarts.
+        assert!(!icons_lost(&mut since, true, start + ICON_GRACE / 2));
+        assert!(since.is_none());
+        let later = start + ICON_GRACE;
+        assert!(!icons_lost(&mut since, false, later));
+        assert!(!icons_lost(&mut since, false, later + ICON_GRACE / 2));
+        assert!(icons_lost(&mut since, false, later + ICON_GRACE));
     }
     #[test]
     fn live_png_arguments() {
