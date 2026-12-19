@@ -8,6 +8,8 @@ pub type Time = DateTime<Utc>;
 pub struct Snapshot {
     pub pools: Vec<Pool>,
     pub measured: Option<Time>,
+    /// Application-level warnings (i18n keys) drawn at the top of the panel.
+    pub app_notes: Vec<&'static str>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -75,6 +77,7 @@ pub fn short_name(key: &str) -> &str {
 pub fn empty(now: Option<Time>) -> Snapshot {
     Snapshot {
         measured: now,
+        app_notes: Vec::new(),
         pools: KNOWN
             .iter()
             .map(|key| Pool {

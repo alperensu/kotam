@@ -603,6 +603,9 @@ impl Draw<'_> {
     }
     fn content(&mut self, s: &Snapshot, history: &[History], now: Time) -> f32 {
         let mut y = 12.0;
+        for note in &s.app_notes {
+            y = self.wrap(i18n::t(note), 12.0, y, 336.0, self.theme.caution) + 4.0;
+        }
         if s.pools.is_empty() {
             y = self.wrap(i18n::t("empty"), 12.0, y + 8.0, 336.0, self.theme.text);
             y = self.wrap(
@@ -935,6 +938,30 @@ mod tests {
         };
         assert_eq!(bar_fraction(w.left(now).unwrap()), 0.6);
         assert_eq!(marker_fraction(&w, now), Some(0.8));
+    }
+    #[test]
+    fn app_notes_are_added_to_and_removed_from_the_panel() {
+        let Ok(mut fonts) = Fonts::load() else {
+            return;
+        };
+        let now: Time = "2026-12-19T20:00:00Z".parse().unwrap();
+        let mut s = model::empty(Some(now));
+        let mut height = |s: &Snapshot| {
+            Draw {
+                fonts: &mut fonts,
+                pm: None,
+                scale: 1.0,
+                offset: 0.0,
+                theme: Theme::new(false, &[]),
+            }
+            .content(s, &[], now)
+        };
+        let plain = height(&s);
+        s.app_notes = vec!["widget_fallback"];
+        let with = height(&s);
+        assert!(with > plain);
+        s.app_notes.clear();
+        assert_eq!(height(&s), plain);
     }
     #[test]
     fn short_history_hides_the_trend_line() {

@@ -68,7 +68,7 @@ Gösterge, Explorer görev çubuğuna (`Shell_TrayWnd`) alt pencere olarak bağl
 
 ## Ayarlar
 
-`%APPDATA%/Kotam/ayarlar.toml` ilk açılışta tüm ayarları ve İngilizce yorumlarıyla oluşturulur. Menüden yapılan değişikliklerde belgelenmiş ayarlar ve yorumlar korunur. Elle yapılan değişiklikler sonraki yenilemede uygulanır. Kotam çalışırken elle düzenleme dosyayı okunamaz bırakırsa son geçerli ayarlar kullanılmaya devam eder ve bir tepsi bildirimi gösterilir; dosya taşınmaz veya yeniden yazılmaz. Başlangıçta okunamayan (veya 1 MiB'tan büyük) dosya `ayarlar.toml.bozuk-*` olarak yedeklenir (en yeni beş yedek tutulur) ve varsayılanlar yazılır. Arayüz Türkçe ve İngilizcedir. Ayar anahtarları Türkçe olarak korunmuştur.
+`%APPDATA%/Kotam/ayarlar.toml` ilk açılışta tüm ayarları ve İngilizce yorumlarıyla oluşturulur. Menüden yapılan değişikliklerde belgelenmiş ayarlar ve yorumlar korunur. Elle yapılan değişiklikler sonraki yenilemede uygulanır. Kotam çalışırken elle düzenleme dosyayı okunamaz bırakırsa son geçerli ayarlar kullanılmaya devam eder ve bir uyarı gösterilir (bildirimler açıksa tepsi bildirimi, kapalıysa panelin üstünde); dosya taşınmaz veya yeniden yazılmaz. Başlangıçta okunamayan (veya 1 MiB'tan büyük) dosya `ayarlar.toml.bozuk-*` olarak yedeklenir (en yeni beş yedek tutulur) ve varsayılanlar yazılır. Arayüz Türkçe ve İngilizcedir. Ayar anahtarları Türkçe olarak korunmuştur.
 
 | Anahtar | Anlamı |
 | --- | --- |
@@ -77,7 +77,7 @@ Gösterge, Explorer görev çubuğuna (`Shell_TrayWnd`) alt pencere olarak bağl
 | `gorev_cubugu` | Gömülü görev çubuğu göstergesi (varsayılan true). |
 | `gorev_cubugu_havuzlar` | Göstergede gösterilen havuzlar. Varsayılan algılanan en fazla üç sağlayıcı: `claude`, `codex`, `antigravity`, `copilot`, `meshy`, ardından özel komutlar. Boş liste algılanan havuzlardan otomatik seçim yapar. |
 | `tepside` | Tepside ayrı simge gösterilecek havuzlar (varsayılan boş liste). Önceden seçilmiş havuzlar korunur. |
-| `bildirimler` | Limit bildirimlerini etkinleştirir (varsayılan true). |
+| `bildirimler` | Limit bildirimlerini ve tepsi balonlarını etkinleştirir (varsayılan false). Açmak için `true` yazın veya tepsi menüsünde "Uyarı bildirimleri" öğesini işaretleyin. Kapalıyken hiç balon gösterilmez; uygulama uyarıları (ayar sorunları, gösterge yedeği) panelin en üstünde görünür. |
 | `windows_ile_baslat` | Windows ile başlatma; tepsi menüsünden yönetilir. |
 | `copilot_gh_kullanici` | İsteğe bağlı GitHub CLI hesabı. Boşsa etkin hesap. |
 | `codex_hesap` | İsteğe bağlı CodexBar hesap kimliği. Boşsa otomatik seçim yapılır. Seçildiğinde hesapsız oturum yedeği kullanılmaz. |

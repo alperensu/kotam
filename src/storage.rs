@@ -54,7 +54,7 @@ impl Default for Config {
             tepside: Vec::new(),
             gorev_cubugu: true,
             gorev_cubugu_havuzlar: Vec::new(),
-            bildirimler: true,
+            bildirimler: false,
             windows_ile_baslat: false,
             warnings: Vec::new(),
         }
@@ -115,7 +115,7 @@ gorev_cubugu_havuzlar = {}
 # Pool keys shown as separate icons in the system tray.
 tepside = {}
 
-# Enable quota notifications.
+# Quota notifications (off by default; true enables tray balloons).
 bildirimler = {}
 
 # Start Kotam with Windows.
@@ -1022,6 +1022,10 @@ mod tests {
         fs::remove_dir(store.dir).unwrap();
     }
     #[test]
+    fn notifications_are_off_by_default() {
+        assert!(!Config::default().bildirimler);
+    }
+    #[test]
     fn notifications_and_reset() {
         let now = chrono::Utc::now();
         let mut s = Snapshot {
@@ -1036,6 +1040,7 @@ mod tests {
                 }],
                 ..Default::default()
             }],
+            ..Default::default()
         };
         let mut n = Notices::default();
         assert_eq!(n.update(&s, now, true).len(), 1);
@@ -1069,6 +1074,7 @@ mod tests {
                 ..Default::default()
             }],
             measured: Some(now),
+            ..Default::default()
         };
         assert!(Notices::default().update(&s, now, true).is_empty());
         let history = [History {

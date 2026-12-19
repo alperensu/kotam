@@ -295,6 +295,30 @@ fn pending_warnings(shown: &[&'static str], current: &[&'static str]) -> Vec<&'s
     }
     pending
 }
+/// Single gate for tray balloons: nothing is shown while notifications are off.
+fn balloon_allowed(enabled: bool) -> bool {
+    enabled
+}
+/// Application warnings shown in the panel instead of balloons while notifications are off.
+fn app_notes(
+    enabled: bool,
+    config_warnings: &[&'static str],
+    fallback: bool,
+    reload_failed: bool,
+) -> Vec<&'static str> {
+    if balloon_allowed(enabled) {
+        return Vec::new();
+    }
+    let mut notes = pending_warnings(&[], config_warnings);
+    if fallback {
+        notes.push("widget_fallback");
+    }
+    if reload_failed {
+        notes.push("settings_reload_failed");
+    }
+    notes.dedup();
+    notes
+}
 const ICON_GRACE: std::time::Duration = std::time::Duration::from_secs(120);
 const GUID_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
 /// True when no tray icon has been installed for `ICON_GRACE`.
@@ -353,6 +377,7 @@ struct App {
     widget_timer: usize,
     fallback: bool,
     fallback_notified: bool,
+    reload_failed: bool,
     widget_failures: VecDeque<Instant>,
     shell_debounce: [Debounce; 3],
     debounce_timer: usize,
@@ -514,6 +539,9 @@ impl App {
             }
         }
         self.animation_timer();
+        if self.fallback != old_fallback && !self.config.bildirimler {
+            self.redraw();
+        }
     }
     fn animation_timer(&mut self) {
         let active = self.widget.as_ref().is_some_and(widget::Widget::active);
@@ -655,6 +683,12 @@ impl App {
         }
     }
     fn redraw(&mut self) {
+        self.snapshot.app_notes = app_notes(
+            self.config.bildirimler,
+            &self.config.warnings,
+            self.fallback,
+            self.reload_failed,
+        );
         if let Some(p) = &mut self.panel
             && p.redraw(&mut self.fonts, &self.snapshot, &self.history, self.busy)
                 .is_err()
@@ -829,7 +863,8 @@ impl App {
     // Shows a balloon through a tray icon that the shell knows, preferring one
     // registered with its GUID. Returns false when nothing could be shown.
     fn notify(&self, message: &str) -> bool {
-        self.icons.values().any(|tray| tray.balloon(message))
+        balloon_allowed(self.config.bildirimler)
+            && self.icons.values().any(|tray| tray.balloon(message))
     }
     // Warnings are shown once per change of the warning set; one that could not be
     // shown yet (no tray icon) is retried later.
@@ -897,14 +932,19 @@ impl App {
                     self.reload_pending = false;
                 }
                 match result {
-                    Ok(Some(loaded)) => self.update_config(loaded.config, loaded.providers),
+                    Ok(Some(loaded)) => {
+                        self.reload_failed = false;
+                        self.update_config(loaded.config, loaded.providers)
+                    }
                     Ok(None) => (),
                     Err(invalid) => {
                         if invalid {
                             self.notify(i18n::t("settings_reload_failed"));
                         }
+                        self.reload_failed = invalid;
                         self.menus.sync(&self.config);
                         self.sync_tray();
+                        self.redraw();
                     }
                 }
                 if !self.config.bildirimler {
@@ -1062,6 +1102,7 @@ impl App {
         let s = Snapshot {
             pools,
             measured: Some(now),
+            ..Default::default()
         };
         for p in &s.pools {
             let _ = self.menus.add_pool(&p.key, &self.config);
@@ -1358,6 +1399,7 @@ fn run() -> Result<()> {
         widget_timer: 0,
         fallback: false,
         fallback_notified: false,
+        reload_failed: false,
         widget_failures: VecDeque::new(),
         shell_debounce: Default::default(),
         debounce_timer: 0,
@@ -1429,7 +1471,7 @@ fn run() -> Result<()> {
                 if fallback != app.fallback
                     || app.icons.is_empty()
                     || app.no_guid.values().any(|t| t.elapsed() >= GUID_RETRY)
-                    || (app.fallback && !app.fallback_notified)
+                    || (app.fallback && !app.fallback_notified && app.config.bildirimler)
                 {
                     app.sync_tray();
                 }
@@ -1499,6 +1541,7 @@ fn live_snapshot(config: &Config, io: &dyn providers::Io) -> Snapshot {
     Snapshot {
         pools,
         measured: Some(Utc::now()),
+        ..Default::default()
     }
 }
 fn icon_file_key(key: &str) -> String {
@@ -1712,6 +1755,25 @@ mod tests {
             guid_for(path, "codex"),
             guid_for(std::path::Path::new(r"C:\Downloads\kotam.exe"), "codex")
         );
+    }
+    #[test]
+    fn balloons_are_gated_by_the_setting() {
+        assert!(!balloon_allowed(false));
+        assert!(balloon_allowed(true));
+    }
+    #[test]
+    fn app_notes_appear_only_while_notifications_are_off() {
+        assert!(app_notes(true, &["settings_corrupt"], true, true).is_empty());
+        assert!(app_notes(false, &[], false, false).is_empty());
+        assert_eq!(
+            app_notes(false, &["settings_corrupt", "settings_corrupt"], true, true),
+            [
+                "settings_corrupt",
+                "widget_fallback",
+                "settings_reload_failed"
+            ]
+        );
+        assert_eq!(app_notes(false, &[], true, false), ["widget_fallback"]);
     }
     #[test]
     fn warnings_are_shown_only_when_the_set_changes() {

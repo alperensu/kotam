@@ -68,7 +68,7 @@ The widget attaches as a child window of Explorer's taskbar (`Shell_TrayWnd`), s
 
 ## Settings
 
-`%APPDATA%/Kotam/ayarlar.toml` is created on first launch with all settings and English comments. Menu changes retain the documented settings and comments. Manual edits take effect at the next refresh. If a manual edit leaves the file unreadable while Kotam is running, the last valid settings stay in use and one tray notification is shown; the file is not moved or rewritten. At startup an unreadable file (or one larger than 1 MiB) is backed up as `ayarlar.toml.bozuk-*` (the newest five backups are kept) and defaults are written. The GUI supports Turkish and English. The settings keys retain their Turkish names.
+`%APPDATA%/Kotam/ayarlar.toml` is created on first launch with all settings and English comments. Menu changes retain the documented settings and comments. Manual edits take effect at the next refresh. If a manual edit leaves the file unreadable while Kotam is running, the last valid settings stay in use and one warning is shown (a tray notification when notifications are on, otherwise at the top of the panel); the file is not moved or rewritten. At startup an unreadable file (or one larger than 1 MiB) is backed up as `ayarlar.toml.bozuk-*` (the newest five backups are kept) and defaults are written. The GUI supports Turkish and English. The settings keys retain their Turkish names.
 
 | Key | Meaning |
 | --- | --- |
@@ -77,7 +77,7 @@ The widget attaches as a child window of Explorer's taskbar (`Shell_TrayWnd`), s
 | `gorev_cubugu` | Enable the embedded taskbar widget (default true). |
 | `gorev_cubugu_havuzlar` | Pool keys shown in the widget. Default: up to three detected providers in order `claude`, `codex`, `antigravity`, `copilot`, `meshy`, then custom commands. An empty list automatically selects detected pools. |
 | `tepside` | Separate tray icons (empty by default). Existing selections are preserved. |
-| `bildirimler` | Enable quota notifications (default true). |
+| `bildirimler` | Enable quota notifications and tray balloons (default false). Set `true`, or tick "Quota notifications" in the tray menu, to enable. While off, no balloon is shown; app warnings (settings problems, widget fallback) appear at the top of the panel instead. |
 | `windows_ile_baslat` | Start with Windows; managed via the tray menu. |
 | `copilot_gh_kullanici` | Optional GitHub CLI account name. Empty uses the active account. |
 | `codex_hesap` | Optional CodexBar snapshot account ID. Empty uses automatic selection. If set, unscoped session fallback is disabled. |
