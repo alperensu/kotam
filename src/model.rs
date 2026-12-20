@@ -335,7 +335,7 @@ mod tests {
             assert!(pool(s).narrowest(now()).is_none(), "{s}");
         }
         assert_eq!(
-            translate_warning("active account not verified"),
+            translate_warning("claude", "active account not verified"),
             "Etkin hesap doğrulanamadı; oturum ölçümü kullanılıyor"
         );
     }

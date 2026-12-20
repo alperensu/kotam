@@ -1,6 +1,10 @@
 use crate::{Event, Events};
 use std::{
-    sync::{OnceLock, mpsc},
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::Duration,
 };
@@ -155,9 +159,15 @@ fn button_right(
 static NUDGE: OnceLock<mpsc::Sender<()>> = OnceLock::new();
 
 /// Asks the measuring thread for an immediate pass (theme change, shell restart).
+/// A nudge already waits for the measuring thread; further ones add nothing.
+static PENDING: AtomicBool = AtomicBool::new(false);
+
 pub fn nudge() {
-    if let Some(tx) = NUDGE.get() {
-        let _ = tx.send(());
+    if let Some(tx) = NUDGE.get()
+        && !PENDING.swap(true, Ordering::AcqRel)
+        && tx.send(()).is_err()
+    {
+        PENDING.store(false, Ordering::Release);
     }
 }
 
@@ -185,7 +195,10 @@ fn auto_hidden_bar() -> Option<AppBar> {
 pub fn start(events: Events) {
     let mut previous = crate::theme::current();
     let (wake, woken) = mpsc::channel::<()>();
-    let _ = NUDGE.set(wake);
+    // A second start would leave its thread without a live sender.
+    if NUDGE.set(wake).is_err() {
+        return;
+    }
     thread::spawn(move || unsafe {
         let initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
         let automation = initialized.then(|| automation().ok()).flatten();
@@ -221,7 +234,12 @@ pub fn start(events: Events) {
             })) {
                 break;
             }
-            let _ = woken.recv_timeout(Duration::from_secs(3));
+            if let Err(mpsc::RecvTimeoutError::Disconnected) =
+                woken.recv_timeout(Duration::from_secs(3))
+            {
+                thread::sleep(Duration::from_secs(3));
+            }
+            PENDING.store(false, Ordering::Release);
             while woken.try_recv().is_ok() {}
         }
         drop(automation);

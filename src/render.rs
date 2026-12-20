@@ -810,7 +810,7 @@ impl<'a> Draw<'a> {
             } else {
                 tertiary
             };
-            note!(i18n::warning(warning), color, WARNING_LINES);
+            note!(i18n::warning(&p.key, warning), color, WARNING_LINES);
         }
         if let Some(age) = p
             .observed
@@ -894,7 +894,7 @@ impl<'a> Draw<'a> {
         y = self.rows(p, now, y);
         let mut first_cut = false;
         if let Some(warning) = p.warnings.first() {
-            let text = i18n::warning(warning);
+            let text = i18n::warning(&p.key, warning);
             first_cut = self.fonts.width(&text, 12.0, 400.0) > INNER_W;
             let text = self.fit(&text, 12.0, 400.0, INNER_W);
             let color = if needs_action(warning) {
@@ -1539,8 +1539,10 @@ mod tests {
         let mut fonts = Fonts::load().unwrap();
         let now: Time = "2026-12-19T20:00:00Z".parse().unwrap();
         let mut s = five_pools(now);
+        // A custom command: its own warning text is shown.
+        s.pools[1].key = "ozel".into();
         let style = PanelStyle {
-            expanded: Some("codex"),
+            expanded: Some("ozel"),
             ..PanelStyle::preview(Theme::new(false, &[]))
         };
         let height = |s: &Snapshot, fonts: &mut Fonts| {

@@ -362,8 +362,10 @@ impl Tooltip {
 impl Drop for Tooltip {
     fn drop(&mut self) {
         unsafe {
-            // Another process may have destroyed the window already.
-            if IsWindow(Some(self.hwnd)).as_bool() {
+            // Another process may have destroyed the window already, and the
+            // handle may belong to a newer window now: act only on our own record.
+            let own = paint_of(self.hwnd).is_some_and(|p| p.serial == self.serial);
+            if own && IsWindow(Some(self.hwnd)).as_bool() {
                 let _ = KillTimer(Some(self.hwnd), SHOW_TIMER);
                 let _ = DestroyWindow(self.hwnd);
             }

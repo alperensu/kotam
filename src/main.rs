@@ -600,14 +600,17 @@ impl App {
                 self.sync_icons();
             }
             widget::CHANGED => self.sync_icons(),
-            widget::THEME if theme::refresh() => {
+            widget::THEME => {
+                // Settings changes (auto-hide, work area) need a fresh measurement too.
                 taskbar::nudge();
-                theme::menu_theme();
-                if let Some(p) = &mut self.panel {
-                    p.update_theme();
+                if theme::refresh() {
+                    theme::menu_theme();
+                    if let Some(p) = &mut self.panel {
+                        p.update_theme();
+                    }
+                    self.sync_icons();
+                    self.redraw();
                 }
-                self.sync_icons();
-                self.redraw();
             }
             _ => {}
         }
@@ -836,6 +839,8 @@ impl App {
                 ) {
                     Ok(tray) => {
                         self.no_guid.remove(key);
+                        // Fill the rectangle cache in the turn the icon is added.
+                        let _ = tray.rect();
                         self.icons.insert(key.clone(), tray);
                         continue;
                     }
@@ -866,6 +871,7 @@ impl App {
                 &tip,
             ) {
                 Ok(tray) => {
+                    let _ = tray.rect();
                     self.icons.insert(key.clone(), tray);
                 }
                 Err(e) => {
