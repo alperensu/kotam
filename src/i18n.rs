@@ -272,8 +272,10 @@ pub fn warning(key: &str, s: &str) -> String {
         .filter(|n| *n != 429)
     {
         return match (current(), status) {
+            (Lang::Tr, ..400) => format!("Beklenmeyen yanıt (HTTP {status})"),
             (Lang::Tr, 500..) => format!("Sunucu hatası (HTTP {status})"),
             (Lang::Tr, _) => format!("İstek reddedildi (HTTP {status})"),
+            (Lang::En, ..400) => format!("Unexpected response (HTTP {status})"),
             (Lang::En, 500..) => format!("Server error (HTTP {status})"),
             (Lang::En, _) => format!("Request rejected (HTTP {status})"),
         };
@@ -432,13 +434,15 @@ fn clip_bytes(s: &str, max: usize) -> &str {
 
 /// Unicode format (Cf) characters: bidirectional controls, zero-width and
 /// joiner characters, byte-order marks and tag characters. They are invisible
-/// and can reorder or hide text, so they are dropped from custom warnings.
+/// and can reorder or hide text, so they are dropped from custom text. Variation
+/// selectors and Hangul fillers are included: they render as nothing.
 fn is_invisible_format(c: char) -> bool {
     matches!(c as u32,
         0x00AD | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F | 0x0890..=0x0891 | 0x08E2
         | 0x180E | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F | 0xFEFF
         | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD | 0x13430..=0x1343F | 0x1BCA0..=0x1BCA3
-        | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F)
+        | 0x1D173..=0x1D17A | 0xE0000..=0xE007F | 0xFE00..=0xFE0F | 0xE0100..=0xE01EF
+        | 0x115F | 0x1160 | 0x3164 | 0xFFA0)
 }
 
 /// Text of a warning that has no translation. Built-in providers can echo
@@ -453,19 +457,46 @@ fn unknown_warning(key: &str, s: &str) -> String {
             )
             .into();
     }
-    let clean: String = clip_bytes(s, UNKNOWN_WARNING_BYTES)
-        .chars()
-        .filter(|c| !is_invisible_format(*c))
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    let clean = clean.trim();
+    let clean = display_safe(
+        clip_bytes(s, UNKNOWN_WARNING_BYTES),
+        UNKNOWN_WARNING_CHARS + 1,
+    );
     if clean.chars().count() > UNKNOWN_WARNING_CHARS {
         let mut out: String = clean.chars().take(UNKNOWN_WARNING_CHARS - 1).collect();
         out.push('…');
         out
     } else {
-        clean.to_owned()
+        clean
     }
+}
+
+/// The one filter for text that comes from a custom command and is shown to
+/// the user: control characters, line and paragraph separators and other
+/// whitespace become a space; invisible format characters are removed; runs of
+/// spaces collapse; the ends are trimmed; the result is cut at `max` characters.
+pub(crate) fn display_safe(s: &str, max: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0;
+    for c in s.chars() {
+        if is_invisible_format(c) {
+            continue;
+        }
+        let c = if c.is_control() || c.is_whitespace() {
+            ' '
+        } else {
+            c
+        };
+        if c == ' ' && (out.is_empty() || out.ends_with(' ')) {
+            continue;
+        }
+        if count >= max {
+            break;
+        }
+        out.push(c);
+        count += 1;
+    }
+    out.truncate(out.trim_end().len());
+    out
 }
 pub fn tooltip(pool: &Pool, now: Time, initial: bool) -> String {
     let mut s = crate::model::short_name(&pool.key).to_owned();
@@ -560,6 +591,31 @@ mod tests {
             assert!(!shown.starts_with("The provider") && !shown.starts_with("Sağlayıcıdan"));
         }
         assert!(warning("claude", "HTTP 502").contains("502"));
+        for (text, tr, en) in [
+            (
+                "HTTP 302",
+                "Beklenmeyen yanıt (HTTP 302)",
+                "Unexpected response (HTTP 302)",
+            ),
+            (
+                "HTTP 101",
+                "Beklenmeyen yanıt (HTTP 101)",
+                "Unexpected response (HTTP 101)",
+            ),
+            (
+                "HTTP 404",
+                "İstek reddedildi (HTTP 404)",
+                "Request rejected (HTTP 404)",
+            ),
+            (
+                "HTTP 503",
+                "Sunucu hatası (HTTP 503)",
+                "Server error (HTTP 503)",
+            ),
+        ] {
+            let shown = warning("codex", text);
+            assert!(shown == tr || shown == en, "{shown}");
+        }
         assert!(warning("meshy", "HTTP 429").contains("429"));
         let scan = warning("codex", "session scan limit reached");
         assert!(scan.contains("limit") || scan.contains("sınıra"));
@@ -576,6 +632,48 @@ mod tests {
         assert_eq!(warning("my", bidi), "okevil!");
         assert_eq!(warning("my", "\u{200B}\u{202E} \t\u{2066}"), "");
         assert_eq!(warning("my", "   "), "");
+    }
+    #[test]
+    fn display_safe_filters_every_class() {
+        assert_eq!(
+            display_safe("a\u{0}b\u{1b}c\u{7f}d\u{85}e", 50),
+            "a b c d e"
+        );
+        assert_eq!(display_safe("a\u{2028}b\u{2029}c\nd\te", 50), "a b c d e");
+        let removed = [
+            '\u{202A}',
+            '\u{202E}',
+            '\u{2066}',
+            '\u{2069}',
+            '\u{200E}',
+            '\u{200F}',
+            '\u{061C}',
+            '\u{200B}',
+            '\u{200D}',
+            '\u{2060}',
+            '\u{FEFF}',
+            '\u{00AD}',
+            '\u{FE00}',
+            '\u{FE0F}',
+            '\u{E0100}',
+            '\u{E01EF}',
+            '\u{E0000}',
+            '\u{E0041}',
+            '\u{E007F}',
+            '\u{115F}',
+            '\u{1160}',
+            '\u{3164}',
+            '\u{FFA0}',
+        ];
+        for c in removed {
+            assert_eq!(display_safe(&format!("a{c}b"), 50), "ab", "{:X}", c as u32);
+        }
+        assert_eq!(display_safe("  a \t\n  b   c  ", 50), "a b c");
+        assert_eq!(display_safe("\u{200B} \u{3164}\t", 50), "");
+        assert_eq!(display_safe("ççççç", 3), "ççç");
+        assert_eq!(display_safe("ab cd", 3), "ab");
+        assert_eq!(display_safe("日本語", 2), "日本");
+        assert_eq!(display_safe("ok", 0), "");
     }
     #[test]
     fn warning_input_is_cut_before_matching() {

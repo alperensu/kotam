@@ -802,6 +802,11 @@ impl<'a> Draw<'a> {
             y += 24.0;
         }
         let mut seen: Vec<String> = Vec::new();
+        // The closed card header shows the first non-blank warning.
+        let header_warning = p
+            .warnings
+            .iter()
+            .position(|w| !i18n::warning(&p.key, w).is_empty());
         for (i, warning) in p.warnings.iter().enumerate() {
             let text = i18n::warning(&p.key, warning);
             // Blank text is dropped; a repeated (e.g. fixed "unrecognised") line shows once.
@@ -809,7 +814,7 @@ impl<'a> Draw<'a> {
             if !repeated {
                 seen.push(text.clone());
             }
-            if repeated || (i == 0 && !first_warning_cut) {
+            if repeated || (Some(i) == header_warning && !first_warning_cut) {
                 continue;
             }
             let color = if needs_action(warning) {
@@ -902,9 +907,9 @@ impl<'a> Draw<'a> {
         let mut first_cut = false;
         if let Some((warning, text)) = p
             .warnings
-            .first()
+            .iter()
             .map(|w| (w, i18n::warning(&p.key, w)))
-            .filter(|(_, t)| !t.is_empty())
+            .find(|(_, t)| !t.is_empty())
         {
             first_cut = self.fonts.width(&text, 12.0, 400.0) > INNER_W;
             let text = self.fit(&text, 12.0, 400.0, INNER_W);
@@ -1572,6 +1577,35 @@ mod tests {
         assert!(three > short);
         // However long the text, the second warning keeps to three lines.
         assert!(huge - short <= 3.0 * 16.0 + 0.5, "{short} {three} {huge}");
+    }
+    #[test]
+    fn closed_card_shows_first_non_blank_warning_without_duplicating_it() {
+        let mut fonts = Fonts::load().unwrap();
+        let now: Time = "2026-12-19T20:00:00Z".parse().unwrap();
+        let mut s = five_pools(now);
+        s.pools[1].key = "ozel".into();
+        let closed = PanelStyle::preview(Theme::new(false, &[]));
+        let open = PanelStyle {
+            expanded: Some("ozel"),
+            ..closed
+        };
+        let height = |s: &Snapshot, fonts: &mut Fonts, style: PanelStyle| {
+            let c = panel_for(fonts, s, now, 1.0, style).cards;
+            c[1].1 - c[1].0
+        };
+        s.pools[1].warnings = vec![];
+        let none_closed = height(&s, &mut fonts, closed);
+        let none_open = height(&s, &mut fonts, open);
+        // A blank first warning is ignored: the header line shows the next one.
+        s.pools[1].warnings = vec!["\u{200B} ".into(), "real warning".into()];
+        let blank_closed = height(&s, &mut fonts, closed);
+        let blank_open = height(&s, &mut fonts, open);
+        assert!(blank_closed > none_closed, "{none_closed} {blank_closed}");
+        // Expanded: shown once in the header, not repeated in the details.
+        s.pools[1].warnings = vec!["real warning".into()];
+        assert_eq!(blank_closed, height(&s, &mut fonts, closed));
+        assert_eq!(blank_open, height(&s, &mut fonts, open));
+        assert!(blank_open >= none_open);
     }
     #[test]
     fn panel_scales_with_dpi_and_hides_details_when_collapsed() {

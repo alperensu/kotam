@@ -37,14 +37,31 @@ impl Provider for Custom {
 const WINDOW_LIMIT: usize = 10;
 const WARNING_LIMIT: usize = 10;
 const TEXT_LIMIT: usize = 200;
+/// Most characters of a pool key a custom command may name.
+const KEY_LIMIT: usize = 80;
 fn clip(text: &mut String) {
     if let Some((end, _)) = text.char_indices().nth(TEXT_LIMIT) {
         text.truncate(end);
     }
 }
+/// Cleans the text a custom command supplies for display: the plan and each
+/// window name go through the shared filter. A window whose name is empty
+/// afterwards is dropped, like one without a name.
 fn limit_windows(value: &mut Value) {
+    if let Some(plan) = value["plan"].as_str() {
+        value["plan"] = Value::String(crate::i18n::display_safe(plan, TEXT_LIMIT));
+    }
     if let Some(windows) = value["windows"].as_array_mut() {
         windows.truncate(WINDOW_LIMIT);
+        windows.retain_mut(|w| {
+            let Some(name) = w["name"].as_str() else {
+                return true;
+            };
+            let clean = crate::i18n::display_safe(name, TEXT_LIMIT);
+            let keep = !clean.is_empty();
+            w["name"] = Value::String(clean);
+            keep
+        });
     }
 }
 fn parse(key: &str, text: &str, now: Time) -> Result<Vec<Pool>, Error> {
@@ -56,13 +73,17 @@ fn parse(key: &str, text: &str, now: Time) -> Result<Vec<Pool>, Error> {
         let mut map = serde_json::Map::new();
         for (k, v) in object
             .iter()
-            .filter(|(k, v)| !k.trim().is_empty() && !k.starts_with('_') && v["windows"].is_array())
+            .filter(|(k, v)| !k.starts_with('_') && v["windows"].is_array())
+            .filter_map(|(k, v)| {
+                let k = crate::i18n::display_safe(k, KEY_LIMIT);
+                (!k.is_empty()).then_some((k, v))
+            })
             .take(CUSTOM_LIMIT)
         {
             let base = format!(
                 "ozel:{}:havuz:{}",
                 key_component(key),
-                key_component(&bounded_name(k))
+                key_component(&bounded_name(&k))
             );
             let mut key = base.clone();
             let mut count = 2;
@@ -191,6 +212,30 @@ mod tests {
         assert_eq!(pools.len(), 2);
         assert_eq!(pools[0].key, format!("ozel:Demo:havuz:{}", "ü".repeat(80)));
         assert_eq!(pools[1].key, format!("{}:2", pools[0].key));
+    }
+    #[test]
+    fn custom_fields_are_display_safe() {
+        let now = chrono::Utc::now();
+        let json = serde_json::json!({
+            "plan": "\u{202E}Pro\u{200B}\n  Plus\u{2028}",
+            "windows": [
+                {"name": "\u{202E}  Haf\u{200B}ta\u{FE0F}\tlık\n", "used_percent": 5},
+                {"name": "\u{200B}\u{3164} \t", "used_percent": 6},
+                {"name": "ok", "used_percent": 7}
+            ]
+        });
+        let pools = parse("example", &json.to_string(), now).unwrap();
+        assert_eq!(pools[0].plan, "Pro Plus");
+        let names: Vec<_> = pools[0].windows.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(names, ["Hafta lık", "ok"]);
+        let keyed = serde_json::json!({
+            "\u{202E}a\u{200B}b\nc": {"windows": []},
+            "\u{200B}\u{3164}": {"windows": []},
+            "  ": {"windows": []},
+        });
+        let pools = parse("Demo", &keyed.to_string(), now).unwrap();
+        assert_eq!(pools.len(), 1);
+        assert_eq!(pools[0].key, "ozel:Demo:havuz:ab c");
     }
     #[test]
     fn both_schemas_and_invalid() {
