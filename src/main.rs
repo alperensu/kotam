@@ -627,18 +627,12 @@ impl App {
             widget::LEFT => {
                 if let Some(w) = &mut self.widget {
                     let _ = w.hover(&mut self.fonts, None);
-                    if let Some(r) = w.bounds() {
-                        self.toggle(
-                            POINT {
-                                x: (r.left + r.right) / 2,
-                                y: (r.top + r.bottom) / 2,
-                            },
-                            false,
-                        );
+                    if w.bounds().is_some() {
+                        self.toggle(false);
                     }
                 }
             }
-            widget::TRAY_LEFT => self.toggle(cursor(), false),
+            widget::TRAY_LEFT => self.toggle(false),
             widget::RIGHT | widget::TRAY_RIGHT => {
                 if let Some(w) = &mut self.widget {
                     let _ = w.hover(&mut self.fonts, None);
@@ -1178,7 +1172,7 @@ impl App {
             self.notice_timer = 0;
         }
     }
-    fn toggle(&mut self, point: POINT, force: bool) {
+    fn toggle(&mut self, force: bool) {
         if let Some(p) = &mut self.panel {
             if force && p.closing() {
                 self.panel = None;
@@ -1210,7 +1204,7 @@ impl App {
         if let Some(w) = &mut self.widget {
             let _ = w.hover(&mut self.fonts, None);
         }
-        match Panel::open(point) {
+        match Panel::open() {
             Ok(mut p) => {
                 if p.redraw(&mut self.fonts, &self.snapshot, &self.history, self.busy)
                     .is_ok()
@@ -1251,12 +1245,14 @@ impl App {
             panel::POLL if p.hwnd.0 as isize == value => {
                 if p.poll_outside_click() {
                     self.close_panel("dış tıklama", true);
+                } else if p.sync_foreground() {
+                    self.redraw();
                 }
             }
             panel::REFRESH if !p.closing() => match p.button_hit(value, self.busy) {
                 Some(render::Button::Refresh) => self.refresh(),
                 Some(render::Button::Settings) => {
-                    p.set_hover(None, self.busy);
+                    p.set_hover(&mut self.fonts, None, self.busy);
                     p.finish_open();
                     let anchor = (p.hwnd, p.menu_anchor());
                     p.begin_menu();
@@ -1273,14 +1269,36 @@ impl App {
                     }
                     self.redraw();
                 }
-                None => {}
+                None => {
+                    if p.click_card(value, &self.snapshot) {
+                        self.redraw();
+                    }
+                }
             },
+            panel::KEY if !p.closing() => {
+                if p.key(value, &self.snapshot) {
+                    self.redraw();
+                }
+            }
+            panel::EXPAND if p.hwnd.0 as isize == value && !p.closing() => {
+                p.animation_step();
+                self.redraw();
+            }
+            panel::ACTIVATION if p.hwnd.0 as isize == value && !p.closing() => {
+                if p.sync_foreground() {
+                    self.redraw();
+                }
+            }
             panel::SCROLL if !p.closing() => {
                 p.scroll = (p.scroll - value as f32 / 120.0 * 48.0).clamp(0.0, p.max_scroll);
                 self.redraw();
             }
             panel::HOVER | panel::UNHOVER if !p.closing() => {
-                if p.set_hover((code == panel::HOVER).then_some(value), self.busy) {
+                if p.set_hover(
+                    &mut self.fonts,
+                    (code == panel::HOVER).then_some(value),
+                    self.busy,
+                ) {
                     self.redraw();
                 }
             }
@@ -1318,7 +1336,7 @@ impl App {
             return false;
         }
         if id == *self.menus.open.id() {
-            self.toggle(cursor(), true);
+            self.toggle(true);
             return true;
         }
         if id == *self.menus.refresh.id() {
@@ -1629,6 +1647,49 @@ fn live_png(args: &[std::ffi::OsString]) -> Result<()> {
     }
     Ok(())
 }
+struct DebugArgs {
+    path: PathBuf,
+    example: String,
+    lang: String,
+    light: bool,
+    expand: Option<String>,
+}
+const DEBUG_USAGE: &str = "Kullanım: --panel-png <yol> --ornek <json> [--dil tr|en] [--acik] [--genislet <anahtar>] veya --simge-png <klasör> --ornek <json> [--dil tr|en] [--acik]";
+fn debug_args(args: &[std::ffi::OsString]) -> Result<DebugArgs> {
+    let text = |a: &std::ffi::OsString| a.to_str().map(str::to_owned);
+    let mode = args.first().and_then(text).unwrap_or_default();
+    anyhow::ensure!(args.len() >= 2 && !args[1].is_empty(), "{DEBUG_USAGE}");
+    let mut parsed = DebugArgs {
+        path: PathBuf::from(&args[1]),
+        example: String::new(),
+        lang: "tr".into(),
+        light: false,
+        expand: None,
+    };
+    let mut rest = args[2..].iter();
+    while let Some(flag) = rest.next().and_then(text) {
+        let mut value = || rest.next().and_then(text);
+        match flag.as_str() {
+            "--acik" => parsed.light = true,
+            "--ornek" => parsed.example = value().unwrap_or_default(),
+            "--dil" => {
+                parsed.lang = value()
+                    .filter(|l| l == "tr" || l == "en")
+                    .ok_or_else(|| anyhow::anyhow!("{DEBUG_USAGE}"))?;
+            }
+            "--genislet" if mode == "--panel-png" => {
+                parsed.expand = Some(
+                    value()
+                        .filter(|k| !k.is_empty())
+                        .ok_or_else(|| anyhow::anyhow!("{DEBUG_USAGE}"))?,
+                );
+            }
+            _ => anyhow::bail!("{DEBUG_USAGE}"),
+        }
+    }
+    anyhow::ensure!(!parsed.example.is_empty(), "{DEBUG_USAGE}");
+    Ok(parsed)
+}
 fn debug(args: &[std::ffi::OsString]) -> Result<bool> {
     let Some(mode) = args.first().and_then(|s| s.to_str()) else {
         return Ok(false);
@@ -1640,17 +1701,16 @@ fn debug(args: &[std::ffi::OsString]) -> Result<bool> {
     if !["--panel-png", "--simge-png", "--gosterge-png"].contains(&mode) {
         return Ok(false);
     }
-    let light = args.last().is_some_and(|a| a == "--acik");
-    let args = if light { &args[..args.len() - 1] } else { args };
-    anyhow::ensure!(
-        (args.len() == 4
-            || (args.len() == 6 && args[4] == "--dil" && (args[5] == "tr" || args[5] == "en")))
-            && args[2] == "--ornek",
-        "Kullanım: --panel-png <yol> --ornek <json> veya --simge-png <klasör> --ornek <json>"
-    );
-    i18n::install(args.get(5).and_then(|s| s.to_str()).unwrap_or("tr"));
+    let DebugArgs {
+        path,
+        example,
+        lang,
+        light,
+        expand,
+    } = debug_args(args)?;
+    i18n::install(&lang);
     let mut value: serde_json::Value =
-        providers::read_json(std::path::Path::new(&args[3])).map_err(|e| anyhow::anyhow!("{e}"))?;
+        providers::read_json(std::path::Path::new(&example)).map_err(|e| anyhow::anyhow!("{e}"))?;
     let now = value
         .as_object_mut()
         .and_then(|m| m.remove("_ornek_zamani"))
@@ -1665,7 +1725,12 @@ fn debug(args: &[std::ffi::OsString]) -> Result<bool> {
     let mut snapshot = model::parse(&value.to_string(), now)?;
     snapshot.pools.retain(|p| value[&p.key].is_object());
     snapshot.measured = Some(now);
-    let path = PathBuf::from(&args[1]);
+    if let Some(key) = &expand {
+        anyhow::ensure!(
+            snapshot.pools.iter().any(|p| &p.key == key),
+            "--genislet: örnekte '{key}' havuzu yok"
+        );
+    }
     let mut fonts = Fonts::load()?;
     let theme = theme::Theme::new(light, &[]);
     if mode == "--gosterge-png" {
@@ -1683,7 +1748,10 @@ fn debug(args: &[std::ffi::OsString]) -> Result<bool> {
             30_000.0,
             0.0,
             false,
-            render::PanelStyle::preview(theme),
+            render::PanelStyle {
+                expanded: expand.as_deref(),
+                ..render::PanelStyle::preview(theme)
+            },
         )?
         .image
         .save_png(&path)?;
@@ -1723,6 +1791,60 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn debug_arguments_accept_the_expanded_card_option() {
+        let args = |v: &[&str]| v.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+        let ok = debug_args(&args(&[
+            "--panel-png",
+            "p.png",
+            "--ornek",
+            "o.json",
+            "--dil",
+            "en",
+            "--genislet",
+            "codex",
+            "--acik",
+        ]))
+        .unwrap();
+        assert_eq!(ok.expand.as_deref(), Some("codex"));
+        assert_eq!((ok.lang.as_str(), ok.light), ("en", true));
+        let plain = debug_args(&args(&["--panel-png", "p.png", "--ornek", "o.json"])).unwrap();
+        assert!(plain.expand.is_none() && plain.lang == "tr" && !plain.light);
+        // The option exists only for the panel; other flags and missing values fail.
+        assert!(
+            debug_args(&args(&[
+                "--simge-png",
+                "d",
+                "--ornek",
+                "o.json",
+                "--genislet",
+                "x"
+            ]))
+            .is_err()
+        );
+        assert!(
+            debug_args(&args(&[
+                "--panel-png",
+                "p.png",
+                "--ornek",
+                "o.json",
+                "--genislet"
+            ]))
+            .is_err()
+        );
+        assert!(debug_args(&args(&["--panel-png", "p.png"])).is_err());
+        assert!(
+            debug_args(&args(&[
+                "--panel-png",
+                "p.png",
+                "--ornek",
+                "o.json",
+                "--dil",
+                "de"
+            ]))
+            .is_err()
+        );
+    }
     #[test]
     fn reload_note_survives_io_errors_and_clears_on_success() {
         let ok: Result<Option<u8>, bool> = Ok(Some(1));

@@ -12,7 +12,7 @@ use std::time::Instant;
 use tiny_skia::{Color, FillRule, LineCap, PathBuilder, Pixmap, Stroke, Transform};
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
         System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentProcessId},
         UI::{
             HiDpi::GetDpiForWindow,
@@ -732,14 +732,17 @@ impl Widget {
         self.hover = hover;
         self.draw(fonts)?;
         if let Some(index) = hover {
-            let point = POINT {
-                x: (p.rect.left as f32 + spans[index].0 + spans[index].1 / 2.0) as i32,
-                y: p.rect.top,
+            let target = RECT {
+                left: p.rect.left + spans[index].0 as i32,
+                top: p.rect.top,
+                right: p.rect.left + (spans[index].0 + spans[index].1) as i32,
+                bottom: p.rect.bottom,
             };
             self.tip = Some(Tooltip::show(
-                self.hwnd,
+                fonts,
                 &self.items[index].tip,
-                point,
+                target,
+                (8.0 * self.scale).round() as i32,
                 self.theme.light,
                 self.scale,
             )?);

@@ -1,98 +1,74 @@
+//! Windows 11 style tooltip: a small rounded popup with a system shadow, drawn
+//! with the same fonts as the panel. It appears after a short delay, never takes
+//! activation or mouse input, and disappears the moment it is dropped.
+use crate::{
+    panel::Surface,
+    render::{self, Fonts},
+    theme::{Rgba, Theme},
+};
 use anyhow::{Result, anyhow};
+use tiny_skia::{Pixmap, Stroke, Transform};
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, POINT, WPARAM},
-        Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
+        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Graphics::{
+            Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL, DwmSetWindowAttribute},
+            Gdi::{
+                BeginPaint, BitBlt, EndPaint, GetMonitorInfoW, HDC, MONITOR_DEFAULTTONEAREST,
+                MONITORINFO, MonitorFromRect, PAINTSTRUCT, SRCCOPY,
+            },
+        },
         System::LibraryLoader::GetModuleHandleW,
-        UI::{Controls::*, WindowsAndMessaging::*},
+        UI::WindowsAndMessaging::*,
     },
-    core::{PWSTR, w},
+    core::{PCWSTR, w},
 };
 
-pub fn init() {
-    unsafe {
-        let _ = InitCommonControlsEx(&INITCOMMONCONTROLSEX {
-            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_WIN95_CLASSES,
-        });
-    }
+/// Delay before the tooltip becomes visible.
+pub const DELAY_MS: u32 = 400;
+/// DESIGN `dark-tooltip` / `light-tooltip`.
+const DARK: Rgba = [44, 44, 44, 255];
+const LIGHT: Rgba = [249, 249, 249, 255];
+pub const MAX_LINES: usize = 3;
+/// Widest text line, logical pixels (Windows tooltips wrap at about this width).
+const MAX_TEXT_WIDTH: f32 = 280.0;
+const CLASS: PCWSTR = w!("KotamTooltip");
+const SHOW_TIMER: usize = 1;
+
+struct Paint {
+    dc: HDC,
+    width: i32,
+    height: i32,
 }
 
-pub struct Tooltip {
-    hwnd: HWND,
-    // Keep the UTF-16 buffer alive while the control references it.
-    _text: Vec<u16>,
-}
-
-impl Tooltip {
-    pub fn show(owner: HWND, text: &str, point: POINT, light: bool, scale: f32) -> Result<Self> {
-        unsafe {
-            let hwnd = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-                TOOLTIPS_CLASS,
-                None,
-                WS_POPUP | WINDOW_STYLE(TTS_ALWAYSTIP | TTS_NOPREFIX),
-                0,
-                0,
-                0,
-                0,
-                Some(owner),
-                None,
-                Some(GetModuleHandleW(None)?.into()),
-                None,
-            )?;
-            let mut tip = Self {
-                hwnd,
-                _text: text.encode_utf16().chain(Some(0)).collect(),
-            };
-            let _ = SetWindowTheme(
-                hwnd,
-                if light {
-                    w!("Explorer")
-                } else {
-                    w!("DarkMode_Explorer")
-                },
-                None,
-            );
-            let tool = TTTOOLINFOW {
-                cbSize: size_of::<TTTOOLINFOW>() as u32,
-                uFlags: TTF_TRACK | TTF_ABSOLUTE | TTF_TRANSPARENT,
-                hwnd: owner,
-                uId: 1,
-                lpszText: PWSTR(tip._text.as_mut_ptr()),
-                ..Default::default()
-            };
-            let info = LPARAM(&tool as *const _ as isize);
-            if SendMessageW(hwnd, TTM_ADDTOOLW, None, Some(info)).0 == 0 {
-                return Err(anyhow!("Tooltip registration failed"));
+unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_PAINT => unsafe {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(hwnd, &mut ps);
+            let paint = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Paint;
+            if let Some(paint) = paint.as_ref() {
+                let _ = BitBlt(
+                    dc,
+                    0,
+                    0,
+                    paint.width,
+                    paint.height,
+                    Some(paint.dc),
+                    0,
+                    0,
+                    SRCCOPY,
+                );
             }
-            SendMessageW(
-                hwnd,
-                TTM_SETMAXTIPWIDTH,
-                None,
-                Some(LPARAM((320.0 * scale) as isize)),
-            );
-            // Ask the system for the tooltip dimensions so it sits above the source.
-            let size = SendMessageW(hwnd, TTM_GETBUBBLESIZE, None, Some(info)).0;
-            let mut p = POINT {
-                x: point.x - (size as u16 as i32) / 2,
-                y: point.y - ((size >> 16) as u16 as i32) - (4.0 * scale) as i32,
-            };
-            let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
-            let mut monitor_info = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if GetMonitorInfoW(monitor, &mut monitor_info).as_bool() {
-                let work = monitor_info.rcWork;
-                let width = size as u16 as i32;
-                let height = (size >> 16) as u16 as i32;
-                p.x = p.x.clamp(work.left, (work.right - width).max(work.left));
-                p.y = p.y.clamp(work.top, (work.bottom - height).max(work.top));
-            }
-            let coords = LPARAM((p.x as u16 as u32 | ((p.y as u16 as u32) << 16)) as isize);
-            SendMessageW(hwnd, TTM_TRACKPOSITION, None, Some(coords));
-            SendMessageW(hwnd, TTM_TRACKACTIVATE, Some(WPARAM(1)), Some(info));
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        },
+        WM_ERASEBKGND => LRESULT(1),
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        // HTTRANSPARENT is -1: the mouse passes through to the window below.
+        WM_NCHITTEST => LRESULT(-1),
+        WM_TIMER if wp.0 == SHOW_TIMER => unsafe {
+            let _ = KillTimer(Some(hwnd), SHOW_TIMER);
             let _ = SetWindowPos(
                 hwnd,
                 Some(HWND_TOPMOST),
@@ -100,8 +76,214 @@ impl Tooltip {
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
+            LRESULT(0)
+        },
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+/// Registers the tooltip window class; a failure only means no tooltips.
+pub fn init() {
+    unsafe {
+        let Ok(instance) = GetModuleHandleW(None) else {
+            return;
+        };
+        let class = WNDCLASSW {
+            style: CS_DROPSHADOW,
+            lpfnWndProc: Some(proc),
+            hInstance: instance.into(),
+            lpszClassName: CLASS,
+            ..Default::default()
+        };
+        RegisterClassW(&class);
+    }
+}
+
+/// Word-wraps `text` to at most [`MAX_LINES`] lines no wider than `max` logical
+/// pixels at `caption` size; the last line ends in an ellipsis when text is cut.
+pub fn lines(fonts: &mut Fonts, text: &str, max: f32) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for paragraph in text.lines() {
+        let mut line = String::new();
+        for word in paragraph.split_whitespace() {
+            let next = if line.is_empty() {
+                word.to_owned()
+            } else {
+                format!("{line} {word}")
+            };
+            if !line.is_empty() && fonts.width(&next, 12.0, 400.0) > max {
+                out.push(std::mem::take(&mut line));
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            for c in word.chars() {
+                line.push(c);
+                if fonts.width(&line, 12.0, 400.0) > max && line.chars().count() > 1 {
+                    line.pop();
+                    out.push(std::mem::take(&mut line));
+                    line.push(c);
+                }
+            }
+        }
+        if !line.is_empty() {
+            out.push(line);
+        }
+    }
+    if out.len() > MAX_LINES {
+        out.truncate(MAX_LINES);
+        let last = out.pop().unwrap_or_default();
+        out.push(fonts.fit(&format!("{last}…"), 12.0, 400.0, max));
+    }
+    out
+}
+
+/// The tooltip bitmap in physical pixels. `rounded` paints the 4 px corners
+/// (previews); the live window is a plain rectangle that DWM rounds itself.
+pub fn image(
+    fonts: &mut Fonts,
+    text: &str,
+    scale: f32,
+    light: bool,
+    rounded: bool,
+) -> Option<Pixmap> {
+    let lines = lines(fonts, text, MAX_TEXT_WIDTH);
+    if lines.is_empty() {
+        return None;
+    }
+    let widest = lines
+        .iter()
+        .map(|l| fonts.width(l, 12.0, 400.0))
+        .fold(0.0_f32, f32::max);
+    let (w, h) = (widest.ceil() + 16.0, lines.len() as f32 * 16.0 + 12.0);
+    let mut pm = Pixmap::new((w * scale).ceil() as u32, (h * scale).ceil() as u32)?;
+    let theme = Theme::new(light, &[]);
+    let base = if light { LIGHT } else { DARK };
+    let (pw, ph) = (pm.width() as f32, pm.height() as f32);
+    let radius = if rounded { 4.0 * scale } else { 0.0 };
+    if let Some(path) = render::rounded_path(0.0, 0.0, pw, ph, radius) {
+        pm.fill_path(
+            &path,
+            &render::paint(base, 255),
+            tiny_skia::FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+    if let Some(path) = render::rounded_path(0.5, 0.5, pw - 1.0, ph - 1.0, (radius - 0.5).max(0.0))
+    {
+        pm.stroke_path(
+            &path,
+            &render::paint(theme.stroke, 255),
+            &Stroke {
+                width: 1.0,
+                ..Default::default()
+            },
+            Transform::identity(),
+            None,
+        );
+    }
+    for (i, line) in lines.iter().enumerate() {
+        fonts.draw(
+            &mut pm,
+            line,
+            (8.0 * scale, (6.0 + 16.0 * i as f32 + 2.0) * scale),
+            12.0 * scale,
+            400.0,
+            theme.text,
+        );
+    }
+    Some(pm)
+}
+
+/// Top-left of a tooltip of `size` centered above `target` (`gap` pixels between
+/// them), below it when there is no room above, kept inside `work`.
+pub fn place(target: RECT, size: (i32, i32), gap: i32, work: RECT) -> POINT {
+    let x = (target.left + target.right) / 2 - size.0 / 2;
+    let above = target.top - gap - size.1;
+    let y = if above >= work.top {
+        above
+    } else {
+        target.bottom + gap
+    };
+    POINT {
+        x: x.clamp(work.left, (work.right - size.0).max(work.left)),
+        y: y.clamp(work.top, (work.bottom - size.1).max(work.top)),
+    }
+}
+
+pub struct Tooltip {
+    hwnd: HWND,
+    // The window procedure reads these through GWLP_USERDATA.
+    _paint: Box<Paint>,
+    _surface: Surface,
+}
+
+impl Tooltip {
+    /// Creates the tooltip hidden; it becomes visible after [`DELAY_MS`] unless dropped first.
+    pub fn show(
+        fonts: &mut Fonts,
+        text: &str,
+        target: RECT,
+        gap: i32,
+        light: bool,
+        scale: f32,
+    ) -> Result<Self> {
+        let pm = image(fonts, text, scale, light, false).ok_or_else(|| anyhow!("Empty tooltip"))?;
+        let (w, h) = (pm.width(), pm.height());
+        let mut surface = Surface::new(w, h)?;
+        surface.copy(&pm);
+        let work = unsafe {
+            let monitor = MonitorFromRect(&target, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                info.rcWork
+            } else {
+                target
+            }
+        };
+        let at = place(target, (w as i32, h as i32), gap, work);
+        let paint = Box::new(Paint {
+            dc: surface.dc(),
+            width: w as i32,
+            height: h as i32,
+        });
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT,
+                CLASS,
+                None,
+                WS_POPUP,
+                at.x,
+                at.y,
+                w as i32,
+                h as i32,
+                None,
+                None,
+                Some(GetModuleHandleW(None)?.into()),
+                None,
+            )?;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, &*paint as *const Paint as isize);
+            let corner = DWMWCP_ROUNDSMALL;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                std::ptr::from_ref(&corner).cast(),
+                size_of_val(&corner) as u32,
+            );
+            let tip = Self {
+                hwnd,
+                _paint: paint,
+                _surface: surface,
+            };
+            if SetTimer(Some(hwnd), SHOW_TIMER, DELAY_MS, None) == 0 {
+                return Err(anyhow!("Tooltip timer failed"));
+            }
             Ok(tip)
         }
     }
@@ -110,7 +292,87 @@ impl Tooltip {
 impl Drop for Tooltip {
     fn drop(&mut self) {
         unsafe {
+            let _ = KillTimer(Some(self.hwnd), SHOW_TIMER);
+            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(self.hwnd);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn long_text_is_limited_to_three_lines_with_ellipsis() {
+        let mut fonts = Fonts::load().unwrap();
+        let long = "Claude · 5 saatlik %82 (3 sa 6 dk) · Haftalık %52 (4 gün) · Ek kullanım bilinmiyor · \
+                    Aylık premium %70 (24 gün) · Yeni ölçüm bekleniyor · Sınırsız kredi · \
+                    Antigravity Gemini 7 günlük %12 (5 gün 2 sa) · Sıfırlanma 25 Ara 10:00";
+        let out = lines(&mut fonts, long, MAX_TEXT_WIDTH);
+        assert_eq!(out.len(), MAX_LINES);
+        assert!(out.last().unwrap().ends_with('…'));
+        for line in &out {
+            assert!(
+                fonts.width(line, 12.0, 400.0) <= MAX_TEXT_WIDTH + 0.5,
+                "{line}"
+            );
+        }
+        // Short text stays on one untouched line; explicit newlines are kept.
+        assert_eq!(
+            lines(&mut fonts, "Claude · %82", MAX_TEXT_WIDTH),
+            ["Claude · %82"]
+        );
+        assert_eq!(
+            lines(&mut fonts, "a\nb\nc\nd\ne", MAX_TEXT_WIDTH).len(),
+            MAX_LINES
+        );
+        // One enormous word is broken, never overflows.
+        let word = "x".repeat(400);
+        assert!(lines(&mut fonts, &word, MAX_TEXT_WIDTH).len() <= MAX_LINES);
+        assert!(lines(&mut fonts, "", MAX_TEXT_WIDTH).is_empty());
+    }
+
+    #[test]
+    fn tooltip_image_is_opaque_and_uses_tooltip_colors() {
+        let mut fonts = Fonts::load().unwrap();
+        for (light, base) in [(false, DARK), (true, LIGHT)] {
+            let pm = image(&mut fonts, "Claude · %82", 1.0, light, false).unwrap();
+            assert!(pm.data().chunks(4).all(|p| p[3] == 255));
+            // Inside the 1 px stroke, away from the text.
+            let i = ((2 * pm.width() + 2) * 4) as usize;
+            assert_eq!(&pm.data()[i..i + 3], &base[..3]);
+            assert_eq!(pm.height(), 28);
+            let two = image(&mut fonts, "a\nb", 1.0, light, false).unwrap();
+            assert_eq!(two.height(), 44);
+            let big = image(&mut fonts, "Claude · %82", 1.5, light, false).unwrap();
+            assert_eq!(big.height(), 42);
+        }
+        assert!(image(&mut fonts, "", 1.0, false, false).is_none());
+    }
+
+    #[test]
+    fn tooltip_sits_above_target_or_flips_below() {
+        let work = rect(0, 0, 1920, 1040);
+        let widget = rect(1500, 1040, 1700, 1080);
+        // Centered above, 8 px from the taskbar edge.
+        let p = place(widget, (100, 28), 8, work);
+        assert_eq!((p.x, p.y), (1550, 1040 - 8 - 28));
+        // Taskbar at the top: no room above, so below the bar.
+        let top = rect(1500, 0, 1700, 40);
+        let p = place(top, (100, 28), 8, rect(0, 40, 1920, 1080));
+        assert_eq!(p.y, 48);
+        // Clamped to the work area.
+        let edge = rect(1880, 1040, 1920, 1080);
+        assert_eq!(place(edge, (100, 28), 8, work).x, 1820);
     }
 }

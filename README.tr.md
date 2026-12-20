@@ -2,19 +2,23 @@
 
 [English](README.md)
 
-Kotam, yapay zeka aboneliklerinin kalan limitlerini, sıfırlanma zamanlarını ve son 24 saatin limit geçmişini gösteren hafif bir Windows 11 tepsi uygulamasıdır. Kurulu sağlayıcılar bağımsız aralıklarla yenilenir. Panel, kalan yüzdeyi ve eşit harcamada olması gereken kalanı işaretleyen çizgiyi gösterir.
+Kotam, yapay zeka aboneliklerinin kalan limitlerini, sıfırlanma zamanlarını ve son 24 saatin limit geçmişini gösteren hafif bir Windows 11 tepsi uygulamasıdır. Kurulu sağlayıcılar bağımsız aralıklarla yenilenir. Panel, Windows Hızlı Ayarlar gibi kısa ve sağa yaslı bir açılır penceredir: her abonelik plan, tempo ve kalan yüzdeyle kompakt bir kart olarak görünür; her pencerede ilerleme çubuğu ve eşit harcamada olması gereken kalanı işaretleyen çizgi bulunur.
 
 ![Kotam Türkçe panel](docs/panel.png)
+
+Bir kartı genişletmek için karta tıklayın (ya da Tab ile gidip Enter veya Boşluk'a basın): sıfırlanma zamanları, istek sayıları, ek kullanım, uyarılar ve son 24 saat görünür. Aynı anda tek kart açıktır.
+
+![Kotam paneli, genişletilmiş kart](docs/panel-expanded.png)
 
 ![Kotam tepsi simgeleri](docs/icons.png)
 
 [Açık tema tepsi simgeleri](docs/icons-light.png).
 
-Ekran görüntülerindeki ölçümler ve geçmiş örnek verilerdir. Panel önizlemelerinde düz yedek zemin kullanılır. Desteklenen Windows 11 sistemlerinde canlı panel sistem akriliğini kullanır. [Açık tema paneli](docs/panel-light.png) · [İngilizce panel](docs/panel-en.png).
+Ekran görüntülerindeki ölçümler ve geçmiş örnek verilerdir. Panel önizlemelerinde düz yedek zemin kullanılır. Desteklenen Windows 11 sistemlerinde canlı panel sistem akriliğini kullanır; ön planda değilken düz zemin kullanır. [Açık tema paneli](docs/panel-light.png) · [İngilizce panel](docs/panel-en.png).
 
 ## Görev çubuğu göstergesi (Taskbar widget)
 
-Gösterge, birincil Windows 11 görev çubuğunda bildirim alanının hemen solunda görünür. Seçili her aboneliğin sağlayıcı renginde noktası, en dar geçerli kotanın kalanını gösteren halkası ve yüzde ya da kredi bakiyesi bulunur. Üzerine gelince sıfırlanma süreleri görünür; sol tık ayrıntı panelini açıp kapatır, sağ tık tepsi menüsünü açar. DPI ve sistem temasına uyum sağlar; yer daraldığında yalnız halkalar görünür.
+Gösterge, birincil Windows 11 görev çubuğunda bildirim alanının hemen solunda görünür. Seçili her aboneliğin sağlayıcı renginde noktası, en dar geçerli kotanın kalanını gösteren halkası ve yüzde ya da kredi bakiyesi bulunur. Üzerine gelince kısa bir gecikmeyle Windows 11 tarzı bir ipucu sıfırlanma sürelerini gösterir; sol tık ayrıntı panelini açıp kapatır, sağ tık tepsi menüsünü açar. DPI ve sistem temasına uyum sağlar; yer daraldığında yalnız halkalar görünür.
 
 ![Kotam görev çubuğu göstergesi (sahte örnek veri)](docs/taskbar.png)
 
@@ -28,7 +32,7 @@ Görev çubuğuna bağlanmadan sahte JSON verisinden tanı görseli oluşturmak 
 ./kotam.exe --gosterge-png ./taskbar.png --ornek tests/ornekler/gosterge.json --dil tr
 ```
 
-Komut 1x ve @1.5x PNG dosyalarını yazar. Açık tema için `--acik` ekleyin. Bu seçenek `--panel-png` ve `--simge-png` için de geçerlidir.
+Komut 1x ve @1.5x PNG dosyalarını yazar. Açık tema için `--acik` ekleyin. Bu seçenek `--panel-png` ve `--simge-png` için de geçerlidir. `--panel-png` ayrıca bir kartı genişletilmiş çizmek için `--genislet <havuz anahtarı>` (ör. `--genislet codex`) seçeneğini kabul eder.
 
 ## Desteklenen sağlayıcılar
 

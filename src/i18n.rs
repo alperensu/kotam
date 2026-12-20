@@ -200,12 +200,6 @@ pub fn duration(seconds: i64) -> String {
 pub fn reset_label(t: Time, now: Time) -> String {
     current().reset_label(t, now)
 }
-pub fn remaining(left: f64) -> String {
-    match current() {
-        Lang::Tr => format!("%{left:.0} kaldı"),
-        Lang::En => format!("{left:.0}% left"),
-    }
-}
 pub fn tooltip_percent(left: f64) -> String {
     match current() {
         Lang::Tr => format!("%{left:.0}"),

@@ -2,19 +2,23 @@
 
 [Türkçe](README.tr.md)
 
-Kotam is a lightweight Windows 11 tray application showing remaining AI subscription quotas, reset times and the last 24 hours of quota history. Installed providers refresh independently. The panel displays the remaining percentage and a line marking the expected remaining quota at an even spending pace.
+Kotam is a lightweight Windows 11 tray application showing remaining AI subscription quotas, reset times and the last 24 hours of quota history. Installed providers refresh independently. The panel is a short, right-aligned flyout like Windows Quick Settings: each subscription is a compact card with its plan, pace and remaining percentage, and every window shows a progress bar with a mark for the expected remaining quota at an even spending pace.
 
 ![Kotam English panel](docs/panel-en.png)
+
+Click a card (or Tab to it and press Enter or Space) to expand it: reset times, request counts, extra usage, warnings and the last 24 hours appear. One card is open at a time.
+
+![Kotam panel with an expanded card](docs/panel-expanded.png)
 
 ![Kotam tray icons](docs/icons.png)
 
 [Light tray icons](docs/icons-light.png).
 
-Screenshots contain synthetic example data. The panel previews use the solid fallback background. On supported Windows 11 systems, the live panel uses the system acrylic backdrop. [Light panel](docs/panel-en-light.png) · [Turkish panel](docs/panel.png).
+Screenshots contain synthetic example data. The panel previews use the solid fallback background. On supported Windows 11 systems, the live panel uses the system acrylic backdrop. While the panel is not the foreground window it uses the solid background instead of acrylic. [Light panel](docs/panel-en-light.png) · [Turkish panel](docs/panel.png).
 
 ## Taskbar widget
 
-The widget appears directly beside the notification area of the primary Windows 11 taskbar. Each selected subscription has a provider-colored dot, a ring showing the lowest valid remaining quota, and a percentage (or a credit balance). Hover for reset times, left-click to toggle the details panel, and right-click for the same menu as the tray icon. The widget follows DPI and system theme, and uses rings alone when space is limited.
+The widget appears directly beside the notification area of the primary Windows 11 taskbar. Each selected subscription has a provider-colored dot, a ring showing the lowest valid remaining quota, and a percentage (or a credit balance). Hover for reset times (a Windows 11 style tooltip appears after a short delay), left-click to toggle the details panel, and right-click for the same menu as the tray icon. The widget follows DPI and system theme, and uses rings alone when space is limited.
 
 ![Kotam taskbar widget (synthetic example data)](docs/taskbar.png)
 
@@ -28,7 +32,7 @@ To render the widget from synthetic JSON without connecting to the taskbar:
 ./kotam.exe --gosterge-png ./taskbar.png --ornek tests/ornekler/gosterge.json --dil en
 ```
 
-This writes 1x and @1.5x PNG files. Add `--acik` for the light theme. The same option is available for `--panel-png` and `--simge-png`.
+This writes 1x and @1.5x PNG files. Add `--acik` for the light theme. The same option is available for `--panel-png` and `--simge-png`. `--panel-png` also accepts `--genislet <pool key>` (for example `--genislet codex`) to render that card expanded.
 
 ## Supported providers
 

@@ -19,23 +19,26 @@ pub(crate) fn provider(key: &str, theme: Theme) -> Rgba {
         _ => theme.unknown,
     }
 }
-fn mode_color(m: Mode, theme: Theme) -> Rgba {
-    match m {
-        Mode::Full => theme.accent,
-        Mode::Balanced => theme.caution,
-        Mode::Eco => theme.critical,
-        Mode::Unknown => theme.unknown,
-    }
-}
 pub struct Fonts {
     regular: FontVec,
     bold: Option<FontVec>,
     variable: bool,
     icons: Option<Icons>,
+    /// Physical pixel rows (top, bottom) text may touch; set only while a card detail slides.
+    clip: Option<(i32, i32)>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Glyph {
+    Refresh,
+    Settings,
+    Down,
+    Up,
 }
 struct Icons {
     refresh: Outline,
     settings: Outline,
+    down: Option<Outline>,
+    up: Option<Outline>,
     units_per_em: f32,
 }
 impl Icons {
@@ -48,6 +51,12 @@ impl Icons {
         Some(Self {
             refresh: font.outline(refresh)?,
             settings: font.outline(settings)?,
+            down: Some(font.glyph_id('\u{E70D}'))
+                .filter(|id| *id != GlyphId(0))
+                .and_then(|id| font.outline(id)),
+            up: Some(font.glyph_id('\u{E70E}'))
+                .filter(|id| *id != GlyphId(0))
+                .and_then(|id| font.outline(id)),
             units_per_em: font.units_per_em()?,
         })
     }
@@ -73,6 +82,7 @@ impl Fonts {
                 bold: None,
                 variable: true,
                 icons,
+                clip: None,
             })
         } else {
             Ok(Self {
@@ -81,6 +91,7 @@ impl Fonts {
                 bold: load("segoeuib.ttf"),
                 variable: false,
                 icons,
+                clip: None,
             })
         }
     }
@@ -102,6 +113,17 @@ impl Fonts {
             .map(|c| scaled.h_advance(font.glyph_id(if c.is_ascii_digit() { '0' } else { c })))
             .sum()
     }
+    /// `s` shortened with an ellipsis until it fits `max` pixels at `px`.
+    pub(crate) fn fit(&mut self, s: &str, px: f32, weight: f32, max: f32) -> String {
+        if self.width(s, px, weight) <= max {
+            return s.into();
+        }
+        let mut out: String = s.into();
+        while !out.is_empty() && self.width(&format!("{out}…"), px, weight) > max {
+            out.pop();
+        }
+        format!("{}…", out.trim_end())
+    }
     pub(crate) fn draw(
         &mut self,
         pm: &mut Pixmap,
@@ -111,14 +133,28 @@ impl Fonts {
         weight: f32,
         rgb: Rgba,
     ) {
+        let clip = self.clip;
         let font = self.font(weight, px);
-        draw_text(font, pm, s, pos, px, rgb);
+        draw_text(font, pm, s, pos, px, rgb, clip);
     }
-    fn icon(&self, pm: &mut Pixmap, button: Button, center: (f32, f32), px: f32, color: Rgba) {
+    /// Draws an icon-font glyph; false when the font (or that glyph) is unavailable.
+    fn glyph(
+        &self,
+        pm: &mut Pixmap,
+        glyph: Glyph,
+        center: (f32, f32),
+        px: f32,
+        color: Rgba,
+    ) -> bool {
         if let Some(icons) = &self.icons {
-            let outline = match button {
-                Button::Refresh => &icons.refresh,
-                Button::Settings => &icons.settings,
+            let outline = match glyph {
+                Glyph::Refresh => Some(&icons.refresh),
+                Glyph::Settings => Some(&icons.settings),
+                Glyph::Down => icons.down.as_ref(),
+                Glyph::Up => icons.up.as_ref(),
+            };
+            let Some(outline) = outline else {
+                return false;
             };
             let scale = px / icons.units_per_em;
             let bounds = outline.bounds;
@@ -132,11 +168,21 @@ impl Fonts {
                     vertical: scale,
                 },
             );
-            draw_outline(pm, &glyph, color);
+            draw_outline(pm, &glyph, color, None);
+            return true;
         }
+        false
     }
 }
-fn draw_text(font: &FontVec, pm: &mut Pixmap, s: &str, pos: (f32, f32), px: f32, rgb: Rgba) {
+fn draw_text(
+    font: &FontVec,
+    pm: &mut Pixmap,
+    s: &str,
+    pos: (f32, f32),
+    px: f32,
+    rgb: Rgba,
+    clip: Option<(i32, i32)>,
+) {
     let scale = font.pt_to_px_scale(px * 0.75).unwrap_or(px.into());
     let scaled = font.as_scaled(scale);
     let mut pen = pos.0;
@@ -153,18 +199,23 @@ fn draw_text(font: &FontVec, pm: &mut Pixmap, s: &str, pos: (f32, f32), px: f32,
             scale,
             point(pen + (advance - natural_advance) / 2.0, baseline),
         )) {
-            draw_outline(pm, &g, rgb);
+            draw_outline(pm, &g, rgb, clip);
         }
         pen += advance;
     }
 }
-fn draw_outline(pm: &mut Pixmap, glyph: &OutlinedGlyph, color: Rgba) {
+fn draw_outline(pm: &mut Pixmap, glyph: &OutlinedGlyph, color: Rgba, clip: Option<(i32, i32)>) {
     let (w, h) = (pm.width() as i32, pm.height() as i32);
     let bounds = glyph.px_bounds();
     glyph.draw(|x, y, coverage| {
         let x = bounds.min.x as i32 + x as i32;
         let y = bounds.min.y as i32 + y as i32;
-        if x >= 0 && y >= 0 && x < w && y < h {
+        if x >= 0
+            && y >= 0
+            && x < w
+            && y < h
+            && clip.is_none_or(|(top, bottom)| y >= top && y < bottom)
+        {
             let i = ((y * w + x) * 4) as usize;
             let d = &mut pm.data_mut()[i..i + 4];
             let a = coverage.clamp(0.0, 1.0) * color[3] as f32 / 255.0;
@@ -313,18 +364,119 @@ pub fn icon(
     pm
 }
 
+const CARD_X: f32 = 12.0;
+const CARD_W: f32 = 336.0;
+const INNER_X: f32 = 28.0;
+const INNER_W: f32 = 304.0;
+const INNER_R: f32 = 332.0;
+/// Card expand/collapse transition (DESIGN: 200 ms Fluent curve).
+pub const REVEAL_MS: f32 = 200.0;
+
 struct Draw<'a> {
     fonts: &'a mut Fonts,
     pm: Option<&'a mut Pixmap>,
     scale: f32,
     offset: f32,
     theme: Theme,
+    style: PanelStyle<'a>,
+    /// Card extents (top, bottom) in unscrolled logical content coordinates.
+    cards: Vec<(f32, f32)>,
+    /// Logical y range outside of which detail content is not painted.
+    clip: Option<(f32, f32)>,
 }
-impl Draw<'_> {
+struct Headline {
+    text: String,
+    color: Rgba,
+    strong: bool,
+}
+/// First letter upper-cased ("max" -> "Max"); the rest stays as reported.
+fn plan_label(plan: &str) -> String {
+    let mut chars = plan.chars();
+    match chars.next() {
+        Some(first) if first.is_lowercase() => first.to_uppercase().chain(chars).collect(),
+        Some(first) => std::iter::once(first).chain(chars).collect(),
+        None => String::new(),
+    }
+}
+/// "plan · tempo": the pace label is plain text, never colored.
+fn subtitle(p: &Pool, now: Time) -> Option<String> {
+    let plan = plan_label(&p.plan);
+    let mode = p.mode(now);
+    let pace = (mode != Mode::Unknown).then(|| mode.label());
+    match (plan.is_empty(), pace) {
+        (true, None) => None,
+        (false, None) => Some(plan),
+        (true, Some(pace)) => Some(pace.into()),
+        (false, Some(pace)) => Some(format!("{plan} · {pace}")),
+    }
+}
+fn headline(p: &Pool, theme: Theme, now: Time) -> Headline {
+    if let Some(left) = p.narrowest(now).and_then(|w| w.left(now)) {
+        Headline {
+            text: i18n::tooltip_percent(left),
+            color: theme.text,
+            strong: true,
+        }
+    } else if p
+        .windows
+        .iter()
+        .any(|w| !w.extra() && w.unlimited && w.known(now))
+    {
+        Headline {
+            text: i18n::t("unlimited").into(),
+            color: theme.success,
+            strong: true,
+        }
+    } else if let (true, Some(balance)) = (
+        p.key == "meshy",
+        p.windows.iter().find_map(|w| w.credit_balance(now)),
+    ) {
+        Headline {
+            text: i18n::credits(balance),
+            color: theme.text,
+            strong: true,
+        }
+    } else {
+        Headline {
+            text: i18n::t("unknown").into(),
+            color: theme.unknown,
+            strong: false,
+        }
+    }
+}
+/// Warnings that need the user to act are colored; everything else is a quiet note.
+fn needs_action(warning: &str) -> bool {
+    warning.to_ascii_lowercase().contains("open claude code")
+}
+impl<'a> Draw<'a> {
+    fn new(
+        fonts: &'a mut Fonts,
+        pm: Option<&'a mut Pixmap>,
+        scale: f32,
+        theme: Theme,
+        style: PanelStyle<'a>,
+    ) -> Self {
+        Self {
+            fonts,
+            pm,
+            scale,
+            offset: 0.0,
+            theme,
+            style,
+            cards: Vec::new(),
+            clip: None,
+        }
+    }
     fn text(&mut self, s: &str, x: f32, y: f32, px: f32, weight: f32, color: Rgba) {
         if let Some(pm) = &mut self.pm {
             let y = y - self.offset;
             if y * self.scale < pm.height() as f32 && y + px > 0.0 {
+                self.fonts.clip = self.clip.map(|(a, b)| {
+                    (
+                        ((a - self.offset) * self.scale).floor() as i32,
+                        ((b - self.offset) * self.scale).ceil() as i32,
+                    )
+                });
                 self.fonts.draw(
                     pm,
                     s,
@@ -333,17 +485,36 @@ impl Draw<'_> {
                     weight,
                     color,
                 );
+                self.fonts.clip = None;
             }
         }
     }
-    fn right(&mut self, s: &str, x: f32, y: f32, px: f32, weight: f32, color: Rgba) {
+    /// Text centered in a line box of height `line` starting at `top`.
+    #[allow(clippy::too_many_arguments)]
+    fn line(&mut self, s: &str, x: f32, top: f32, px: f32, line: f32, weight: f32, color: Rgba) {
+        self.text(s, x, top + (line - px) / 2.0, px, weight, color);
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn right_line(
+        &mut self,
+        s: &str,
+        right: f32,
+        top: f32,
+        px: f32,
+        line: f32,
+        weight: f32,
+        color: Rgba,
+    ) {
         let w = self.fonts.width(s, px, weight);
-        self.text(s, x - w, y, px, weight, color)
+        self.line(s, right - w, top, px, line, weight, color)
     }
     fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, color: Rgba) {
         if let Some(pm) = &mut self.pm {
             round(pm, (x, y - self.offset, w, h), r, color, self.scale);
         }
+    }
+    fn fit(&mut self, s: &str, px: f32, weight: f32, max: f32) -> String {
+        self.fonts.fit(s, px, weight, max)
     }
     fn wrap(&mut self, s: &str, x: f32, mut y: f32, width: f32, color: Rgba) -> f32 {
         let mut line = String::new();
@@ -380,12 +551,30 @@ impl Draw<'_> {
     }
     fn graph(&mut self, values: &[(f64, Option<f64>)], y: f32) {
         let Some(pm) = &mut self.pm else { return };
+        let mut mask = None;
+        if let Some((a, b)) = self.clip {
+            let top = (a - self.offset) * self.scale;
+            let bottom = (b - self.offset) * self.scale;
+            let Some(rect) = Rect::from_ltrb(0.0, top, pm.width() as f32, bottom) else {
+                return;
+            };
+            let mut m = tiny_skia::Mask::new(pm.width(), pm.height());
+            if let Some(m) = &mut m {
+                m.fill_path(
+                    &PathBuilder::from_rect(rect),
+                    tiny_skia::FillRule::Winding,
+                    false,
+                    Transform::identity(),
+                );
+            }
+            mask = m;
+        }
         let mut path = PathBuilder::new();
         let mut connected = false;
         for (x, value) in values {
             if let Some(v) = value {
                 let (x, y) = (
-                    28.0 + 304.0 * (*x as f32).clamp(0.0, 1.0),
+                    INNER_X + INNER_W * (*x as f32).clamp(0.0, 1.0),
                     y - self.offset + 24.0 * (1.0 - (*v as f32) / 100.0),
                 );
                 if connected {
@@ -405,129 +594,103 @@ impl Draw<'_> {
                     ..Default::default()
                 },
                 Transform::from_scale(self.scale, self.scale),
+                mask.as_ref(),
+            );
+        }
+    }
+    fn chevron(&mut self, up: bool, cx: f32, cy: f32) {
+        let color = self.theme.secondary;
+        let (scale, offset) = (self.scale, self.offset);
+        let Some(pm) = &mut self.pm else { return };
+        let glyph = if up { Glyph::Up } else { Glyph::Down };
+        if self.fonts.glyph(
+            pm,
+            glyph,
+            (cx * scale, (cy - offset) * scale),
+            12.0 * scale,
+            color,
+        ) {
+            return;
+        }
+        // Fallback when the icon font is missing: a plain two-stroke chevron.
+        let dy = if up { 1.75 } else { -1.75 };
+        let mut path = PathBuilder::new();
+        path.move_to(cx - 3.5, cy - offset + dy);
+        path.line_to(cx, cy - offset - dy);
+        path.line_to(cx + 3.5, cy - offset + dy);
+        if let Some(path) = path.finish() {
+            pm.stroke_path(
+                &path,
+                &paint(color, 255),
+                &Stroke {
+                    width: 1.2,
+                    line_cap: tiny_skia::LineCap::Round,
+                    line_join: tiny_skia::LineJoin::Round,
+                    ..Default::default()
+                },
+                Transform::from_scale(scale, scale),
                 None,
             );
         }
     }
-    fn pool(&mut self, p: &Pool, history: &[History], now: Time, mut y: f32) -> f32 {
-        self.rect(28.0, y + 5.0, 8.0, 8.0, 4.0, provider(&p.key, self.theme));
-        let mode = p.mode(now);
-        let mode_x = 332.0 - self.fonts.width(mode.label(), 12.0, 400.0);
-        let name = model::pool_name(&p.key);
-        self.text(name, 44.0, y, 14.0, 600.0, self.theme.text);
-        if mode != Mode::Unknown {
-            self.text(
-                mode.label(),
-                mode_x,
-                y,
-                12.0,
-                400.0,
-                mode_color(mode, self.theme),
-            );
+    /// Label on the left, value on the right, both `caption`.
+    fn row_text(&mut self, label: &str, value: &str, color: Rgba, top: f32) {
+        let value_w = self.fonts.width(value, 12.0, 400.0);
+        let label = self.fit(label, 12.0, 400.0, INNER_W - value_w - 8.0);
+        let secondary = self.theme.secondary;
+        self.line(&label, INNER_X, top, 12.0, 16.0, 400.0, secondary);
+        self.right_line(value, INNER_R, top, 12.0, 16.0, 400.0, color);
+    }
+    /// Compact window rows: one caption line and a progress bar each.
+    fn rows(&mut self, p: &Pool, now: Time, mut y: f32) -> f32 {
+        let shown: Vec<_> = p.windows.iter().filter(|w| !w.extra()).collect();
+        if shown.is_empty() {
+            let unknown = self.theme.unknown;
+            self.line(i18n::t("unknown"), INNER_X, y, 12.0, 16.0, 400.0, unknown);
+            return y + 16.0;
         }
-        let plan_x = 44.0 + self.fonts.width(name, 14.0, 600.0) + 8.0;
-        if !p.plan.is_empty() {
-            if plan_x + self.fonts.width(&p.plan, 12.0, 400.0) <= mode_x - 8.0 {
-                self.text(&p.plan, plan_x, y, 12.0, 400.0, self.theme.secondary);
-            } else {
-                y += 18.0;
-                y = self.wrap(&p.plan, 44.0, y, 288.0, self.theme.secondary) - 18.0;
-            }
-        }
-        y += 30.0;
-        if p.windows.is_empty() {
-            self.text(i18n::t("unknown"), 28.0, y, 12.0, 400.0, self.theme.unknown);
-            y += 16.0;
-        }
-        for (i, w) in p.windows.iter().enumerate() {
+        for (i, w) in shown.into_iter().enumerate() {
             if i > 0 {
-                y += 12.0;
+                y += 10.0;
             }
             let left = w.left(now);
-            if w.extra() {
-                let label = left.map_or_else(
-                    || i18n::t("extra_unknown").into(),
-                    |v| i18n::extra(100.0 - v),
-                );
-                self.text(
-                    &label,
-                    28.0,
-                    y,
-                    12.0,
-                    400.0,
-                    if left.is_some() {
-                        self.theme.secondary
-                    } else {
-                        self.theme.unknown
-                    },
-                );
+            let credits = (p.key == "meshy").then(|| w.credit_balance(now)).flatten();
+            if (w.unlimited && w.known(now)) || credits.is_some() {
+                let (value, color) = if w.unlimited {
+                    (i18n::t("unlimited").into(), self.theme.success)
+                } else {
+                    // The balance is already the card's value; the row adds the reset time.
+                    (
+                        w.reset.map_or_else(
+                            || i18n::credits(credits.unwrap_or_default()),
+                            |t| i18n::duration((t - now).num_seconds()),
+                        ),
+                        self.theme.secondary,
+                    )
+                };
+                self.row_text(&w.label(), &value, color, y);
                 y += 16.0;
                 continue;
             }
-            let credits = (p.key == "meshy").then(|| w.credit_balance(now)).flatten();
-            if (w.unlimited && w.known(now)) || credits.is_some() {
-                let label = if w.unlimited {
-                    i18n::t("unlimited").into()
-                } else {
-                    i18n::credits(credits.unwrap_or_default())
-                };
-                self.text(&w.label(), 28.0, y, 12.0, 400.0, self.theme.secondary);
-                self.right(
-                    &label,
-                    332.0,
-                    y,
-                    20.0,
-                    600.0,
-                    if w.unlimited {
-                        self.theme.success
-                    } else {
-                        self.theme.text
-                    },
-                );
-                y += 28.0;
-                if let Some(t) = w.reset {
-                    self.text(
-                        &i18n::reset(t, now),
-                        28.0,
-                        y,
-                        12.0,
-                        400.0,
-                        self.theme.tertiary,
-                    );
-                    y += 16.0;
+            let (value, color) = match left {
+                Some(v) => {
+                    let mut s = i18n::tooltip_percent(v);
+                    if let Some(t) = w.reset {
+                        s.push_str(&format!(" · {}", i18n::duration((t - now).num_seconds())));
+                    }
+                    (s, self.theme.secondary)
                 }
-                continue;
-            }
-            let label = left.map_or_else(|| i18n::t("unknown").into(), i18n::remaining);
-            let value_px = if left.is_some() { 20.0 } else { 12.0 };
-            let available = 304.0 - self.fonts.width(&label, value_px, 600.0) - 8.0;
-            let end = self.wrap(
-                &w.label(),
-                28.0,
-                y + 4.0,
-                available.max(32.0),
-                self.theme.secondary,
-            );
-            self.right(
-                &label,
-                332.0,
-                y,
-                value_px,
-                600.0,
-                if left.is_some() {
-                    self.theme.text
-                } else {
-                    self.theme.unknown
-                },
-            );
-            y = (y + 28.0).max(end + 4.0);
+                None => (i18n::t("unknown").into(), self.theme.unknown),
+            };
+            self.row_text(&w.label(), &value, color, y);
+            y += 20.0;
             if let Some(pm) = &mut self.pm {
                 progress_bar(pm, self.theme, self.scale, y - self.offset, left);
             }
             if let Some(v) = marker_fraction(w, now)
                 && let Some(pm) = &mut self.pm
                 && let Some(r) = Rect::from_xywh(
-                    (28.0 + 303.0 * v) * self.scale,
+                    (INNER_X + 303.0 * v) * self.scale,
                     (y - self.offset - 3.0) * self.scale,
                     self.scale,
                     9.0 * self.scale,
@@ -535,54 +698,95 @@ impl Draw<'_> {
             {
                 pm.fill_rect(r, &paint(self.theme.text, 179), Transform::identity(), None);
             }
-            y += 12.0;
-            if left.is_none() {
-                self.text(
-                    i18n::t("waiting"),
-                    28.0,
-                    y,
-                    12.0,
-                    400.0,
-                    self.theme.tertiary,
-                );
-                y += 16.0;
+            y += 3.0;
+        }
+        y
+    }
+    /// Everything that appears only when a card is expanded; returns its height.
+    fn detail(
+        &mut self,
+        p: &Pool,
+        history: &[History],
+        now: Time,
+        top: f32,
+        first_warning_cut: bool,
+    ) -> f32 {
+        let tertiary = self.theme.tertiary;
+        let mut y = top;
+        let mut any = false;
+        macro_rules! note {
+            ($text:expr, $color:expr) => {{
+                if any {
+                    y += 4.0;
+                }
+                any = true;
+                y = self.wrap(&$text, INNER_X, y, INNER_W, $color);
+            }};
+        }
+        for w in p.windows.iter().filter(|w| !w.extra()) {
+            let label = w.label();
+            let credits = (p.key == "meshy").then(|| w.credit_balance(now)).flatten();
+            if w.unlimited || credits.is_some() {
+                if let Some(t) = w.reset {
+                    note!(format!("{label} · {}", i18n::reset(t, now)), tertiary);
+                }
+                continue;
+            }
+            if w.left(now).is_none() {
+                note!(format!("{label} · {}", i18n::t("waiting")), tertiary);
             } else if let Some(t) = w.reset {
-                let s = i18n::reset(t, now);
-                self.text(&s, 28.0, y, 12.0, 400.0, self.theme.tertiary);
-                y += 16.0;
+                note!(format!("{label} · {}", i18n::reset(t, now)), tertiary);
             }
-            if let (Some(n), Some(total), Some(_)) = (w.remaining, w.entitlement, left) {
-                self.text(
-                    &i18n::count(n, Some(total), p.key == "meshy"),
-                    28.0,
-                    y,
-                    12.0,
-                    400.0,
-                    self.theme.tertiary,
+            if let (Some(n), Some(total), Some(_)) = (w.remaining, w.entitlement, w.left(now)) {
+                note!(
+                    format!(
+                        "{label} · {}",
+                        i18n::count(n, Some(total), p.key == "meshy")
+                    ),
+                    tertiary
                 );
-                y += 16.0;
             }
+        }
+        for w in p.windows.iter().filter(|w| w.extra()) {
+            let left = w.left(now);
+            let label = left.map_or_else(
+                || i18n::t("extra_unknown").into(),
+                |v| i18n::extra(100.0 - v),
+            );
+            note!(
+                label,
+                if left.is_some() {
+                    self.theme.secondary
+                } else {
+                    self.theme.unknown
+                }
+            );
         }
         let trend = storage::trend(history, &p.key, now);
         if trend_drawable(&trend) {
-            y += 12.0;
-            self.text(i18n::t("trend"), 28.0, y, 12.0, 400.0, self.theme.tertiary);
+            if any {
+                y += 8.0;
+            }
+            any = true;
+            self.text(i18n::t("trend"), INNER_X, y, 12.0, 400.0, tertiary);
             let current = p.narrowest(now).and_then(|w| w.left(now));
-            self.right(
-                &trend_current_label(current),
-                332.0,
-                y,
-                12.0,
-                400.0,
-                self.theme.tertiary,
-            );
+            let label = trend_current_label(current);
+            let w = self.fonts.width(&label, 12.0, 400.0);
+            self.text(&label, INNER_R - w, y, 12.0, 400.0, tertiary);
             y += 16.0;
             self.graph(&trend, y);
             y += 24.0;
         }
-        for warning in &p.warnings {
-            y += 8.0;
-            y = self.wrap(&i18n::warning(warning), 28.0, y, 304.0, self.theme.caution);
+        for (i, warning) in p.warnings.iter().enumerate() {
+            if i == 0 && !first_warning_cut {
+                continue;
+            }
+            let color = if needs_action(warning) {
+                self.theme.caution
+            } else {
+                tertiary
+            };
+            note!(i18n::warning(warning), color);
         }
         if let Some(age) = p
             .observed
@@ -595,14 +799,112 @@ impl Draw<'_> {
                         .any(|w| w.starts_with("Claude rate limited;"))
             })
         {
+            note!(i18n::age(age), tertiary);
+        }
+        if p.windows
+            .iter()
+            .any(|w| !w.extra() && marker_fraction(w, now).is_some())
+        {
+            note!(i18n::t("legend"), tertiary);
+        }
+        if any { y - top } else { 0.0 }
+    }
+    /// How much of a card's detail is revealed: 0 collapsed .. 1 expanded.
+    fn reveal(&self, key: &str) -> f32 {
+        let t = self.style.progress.clamp(0.0, 1.0);
+        if self.style.expanded == Some(key) {
+            t
+        } else if self.style.closing == Some(key) {
+            1.0 - t
+        } else {
+            0.0
+        }
+    }
+    /// One subscription card starting at `top`; returns the card's bottom edge.
+    fn card(&mut self, p: &Pool, history: &[History], now: Time, top: f32, k: f32) -> f32 {
+        let mut y = top + 12.0;
+        let sub = subtitle(p, now);
+        let header = if sub.is_some() { 36.0 } else { 20.0 };
+        let head = headline(p, self.theme, now);
+        let (value_px, value_weight, value_line) = if head.strong {
+            (14.0, 600.0, 20.0)
+        } else {
+            (12.0, 400.0, 16.0)
+        };
+        let value_w = self.fonts.width(&head.text, value_px, value_weight);
+        let value_left = INNER_R - 12.0 - 8.0 - value_w;
+        // 8 px provider dot centered on the 20 px name line.
+        self.rect(
+            INNER_X,
+            y + 6.0,
+            8.0,
+            8.0,
+            4.0,
+            provider(&p.key, self.theme),
+        );
+        let text_x = INNER_X + 8.0 + 12.0;
+        let name = self.fit(
+            model::pool_name(&p.key),
+            14.0,
+            400.0,
+            value_left - 8.0 - text_x,
+        );
+        let primary = self.theme.text;
+        self.line(&name, text_x, y, 14.0, 20.0, 400.0, primary);
+        if let Some(sub) = &sub {
+            let sub = self.fit(sub, 12.0, 400.0, INNER_R - 12.0 - 8.0 - text_x);
+            let secondary = self.theme.secondary;
+            self.line(&sub, text_x, y + 20.0, 12.0, 16.0, 400.0, secondary);
+        }
+        self.right_line(
+            &head.text,
+            INNER_R - 12.0 - 8.0,
+            y + (header - value_line) / 2.0,
+            value_px,
+            value_line,
+            value_weight,
+            head.color,
+        );
+        self.chevron(
+            self.style.expanded == Some(p.key.as_str()),
+            INNER_R - 6.0,
+            y + header / 2.0,
+        );
+        y += header + 8.0;
+        y = self.rows(p, now, y);
+        let mut first_cut = false;
+        if let Some(warning) = p.warnings.first() {
+            let text = i18n::warning(warning);
+            first_cut = self.fonts.width(&text, 12.0, 400.0) > INNER_W;
+            let text = self.fit(&text, 12.0, 400.0, INNER_W);
+            let color = if needs_action(warning) {
+                self.theme.caution
+            } else {
+                self.theme.tertiary
+            };
             y += 8.0;
-            self.text(&i18n::age(age), 28.0, y, 12.0, 400.0, self.theme.tertiary);
+            self.line(&text, INNER_X, y, 12.0, 16.0, 400.0, color);
             y += 16.0;
         }
-        y
+        if k > 0.0 {
+            let old = self.pm.take();
+            let full = self.detail(p, history, now, y + 8.0, first_cut);
+            self.pm = old;
+            if full > 0.0 {
+                let shown = (8.0 + full) * k.clamp(0.0, 1.0);
+                if k < 1.0 {
+                    self.clip = Some((y, y + shown));
+                }
+                self.detail(p, history, now, y + 8.0, first_cut);
+                self.clip = None;
+                y += shown;
+            }
+        }
+        y + 12.0
     }
     fn content(&mut self, s: &Snapshot, history: &[History], now: Time) -> f32 {
         let mut y = 12.0;
+        self.cards.clear();
         for note in &s.app_notes {
             y = self.wrap(i18n::t(note), 12.0, y, 336.0, self.theme.caution) + 4.0;
         }
@@ -624,18 +926,19 @@ impl Draw<'_> {
             );
             return y + 16.0;
         }
-        for p in &s.pools {
+        for (index, p) in s.pools.iter().enumerate() {
             let start = y;
+            let k = self.reveal(&p.key);
             // Measure through the same layout, then paint its background and contents.
             let old = self.pm.take();
-            let end = self.pool(p, history, now, y + 12.0) + 12.0;
+            let end = self.card(p, history, now, start, k);
             self.pm = old;
-            self.rect(12.0, start, 336.0, end - start, 4.0, self.theme.card);
+            self.rect(CARD_X, start, CARD_W, end - start, 4.0, self.theme.card);
             if let Some(pm) = &mut self.pm
                 && let Some(path) = rounded_path(
-                    12.5,
+                    CARD_X + 0.5,
                     start + 0.5 - self.offset,
-                    335.0,
+                    CARD_W - 1.0,
                     end - start - 1.0,
                     3.5,
                 )
@@ -651,12 +954,35 @@ impl Draw<'_> {
                     None,
                 );
             }
-            self.pool(p, history, now, y + 12.0);
+            if self.style.hover_card == Some(index) {
+                self.rect(CARD_X, start, CARD_W, end - start, 4.0, self.theme.hover);
+            }
+            self.card(p, history, now, start, k);
+            if self.style.focus == Some(index)
+                && let Some(pm) = &mut self.pm
+                && let Some(path) = rounded_path(
+                    CARD_X + 1.0,
+                    start + 1.0 - self.offset,
+                    CARD_W - 2.0,
+                    end - start - 2.0,
+                    3.0,
+                )
+            {
+                pm.stroke_path(
+                    &path,
+                    &paint(self.theme.text, 255),
+                    &Stroke {
+                        width: 2.0,
+                        ..Default::default()
+                    },
+                    Transform::from_scale(self.scale, self.scale),
+                    None,
+                );
+            }
+            self.cards.push((start, end));
             y = end + 4.0;
         }
-        y += 4.0;
-        y = self.wrap(i18n::t("legend"), 12.0, y, 336.0, self.theme.tertiary);
-        y + 16.0
+        y - 4.0 + 12.0
     }
 }
 /// The 24-hour line is drawn only once known points cover at least two hours;
@@ -729,21 +1055,36 @@ pub struct PanelImage {
     pub image: Pixmap,
     pub max_scroll: f32,
     pub footer: Footer,
+    /// Card extents (top, bottom) in unscrolled logical content coordinates.
+    pub cards: Vec<(f32, f32)>,
 }
 #[derive(Clone, Copy)]
-pub struct PanelStyle {
+pub struct PanelStyle<'a> {
     pub theme: Theme,
     pub acrylic: bool,
     pub hover: Option<Button>,
     pub scroll_hover: bool,
+    /// Index of the card under the pointer (subtle-hover fill).
+    pub hover_card: Option<usize>,
+    /// Index of the keyboard-focused card (2 px focus ring).
+    pub focus: Option<usize>,
+    /// Pool key of the expanded card, and of the one collapsing, while `progress` runs 0..1.
+    pub expanded: Option<&'a str>,
+    pub closing: Option<&'a str>,
+    pub progress: f32,
 }
-impl PanelStyle {
+impl PanelStyle<'_> {
     pub fn preview(theme: Theme) -> Self {
         Self {
             theme,
             acrylic: false,
             hover: None,
             scroll_hover: false,
+            hover_card: None,
+            focus: None,
+            expanded: None,
+            closing: None,
+            progress: 1.0,
         }
     }
 }
@@ -761,14 +1102,7 @@ pub fn panel(
     style: PanelStyle,
 ) -> anyhow::Result<PanelImage> {
     let theme = style.theme;
-    let full = Draw {
-        fonts,
-        pm: None,
-        scale,
-        offset: 0.0,
-        theme,
-    }
-    .content(s, history, now);
+    let full = Draw::new(fonts, None, scale, theme, style).content(s, history, now);
     let h = (full + 48.0).min(max_height).max(80.0);
     let top = h - 48.0;
     let max_scroll = (full - top).max(0.0);
@@ -782,14 +1116,10 @@ pub fn panel(
             theme.base[3],
         ));
     }
-    let mut d = Draw {
-        fonts,
-        pm: Some(&mut image),
-        scale,
-        offset: scroll.clamp(0.0, max_scroll),
-        theme,
-    };
+    let mut d = Draw::new(fonts, Some(&mut image), scale, theme, style);
+    d.offset = scroll.clamp(0.0, max_scroll);
     d.content(s, history, now);
+    let cards = std::mem::take(&mut d.cards);
     d.offset = 0.0;
     if max_scroll > 0.0 {
         let track = (top - 24.0).max(1.0);
@@ -855,9 +1185,13 @@ pub fn panel(
         let color = if disabled { theme.unknown } else { theme.text };
         if has_icons {
             if let Some(pm) = &mut d.pm {
-                d.fonts.icon(
+                let glyph = match button {
+                    Button::Refresh => Glyph::Refresh,
+                    Button::Settings => Glyph::Settings,
+                };
+                d.fonts.glyph(
                     pm,
-                    button,
+                    glyph,
                     ((x + width / 2.0) * scale, (top + 24.0) * scale),
                     16.0 * scale,
                     color,
@@ -879,6 +1213,7 @@ pub fn panel(
         image,
         max_scroll,
         footer,
+        cards,
     })
 }
 pub fn icon_rgba(pm: &Pixmap) -> Vec<u8> {
@@ -946,15 +1281,9 @@ mod tests {
         };
         let now: Time = "2026-12-19T20:00:00Z".parse().unwrap();
         let mut s = model::empty(Some(now));
+        let theme = Theme::new(false, &[]);
         let mut height = |s: &Snapshot| {
-            Draw {
-                fonts: &mut fonts,
-                pm: None,
-                scale: 1.0,
-                offset: 0.0,
-                theme: Theme::new(false, &[]),
-            }
-            .content(s, &[], now)
+            Draw::new(&mut fonts, None, 1.0, theme, PanelStyle::preview(theme)).content(s, &[], now)
         };
         let plain = height(&s);
         s.app_notes = vec!["widget_fallback"];
@@ -1090,6 +1419,146 @@ mod tests {
                 Some(Button::Settings)
             );
         }
+    }
+    fn five_pools(now: Time) -> Snapshot {
+        let json = r#"{
+            "claude":{"plan":"max","windows":[{"name":"5-hour","used_percent":22,"resets_at":"2026-12-19T23:40:00Z"}]},
+            "codex":{"plan":"plus","windows":[{"name":"weekly (7-day)","used_percent":51,"resets_at":"2026-12-25T10:00:00Z"}]},
+            "antigravity":{"plan":"Google AI Pro","windows":[{"name":"Gemini 5-hour","used_percent":32,"resets_at":"2026-12-19T23:40:00Z"}]},
+            "copilot":{"plan":"Student","windows":[{"name":"premium (monthly)","used_percent":70,"resets_at":"2027-01-01T00:00:00Z"}]},
+            "meshy":{"windows":[{"name":"credits used","remaining":439,"resets_at":"2027-01-01T00:00:00Z"}]}
+        }"#;
+        let mut s = model::parse(json, now).unwrap();
+        s.measured = Some(now);
+        s
+    }
+    fn panel_for(
+        fonts: &mut Fonts,
+        s: &Snapshot,
+        now: Time,
+        scale: f32,
+        style: PanelStyle,
+    ) -> PanelImage {
+        panel(fonts, s, &[], now, scale, 10_000.0, 0.0, false, style).unwrap()
+    }
+    #[test]
+    fn compact_panel_fits_five_subscriptions() {
+        let mut fonts = Fonts::load().unwrap();
+        let now: Time = "2026-12-19T20:00:00Z".parse().unwrap();
+        let s = five_pools(now);
+        assert_eq!(s.pools.len(), 5);
+        let theme = Theme::new(false, &[]);
+        let image = panel_for(&mut fonts, &s, now, 1.0, PanelStyle::preview(theme));
+        assert!(
+            image.image.height() <= 560,
+            "five subscriptions are {} px tall",
+            image.image.height()
+        );
+        assert_eq!(image.max_scroll, 0.0);
+        assert_eq!(image.cards.len(), 5);
+        // Cards are 4 px apart and in order.
+        for pair in image.cards.windows(2) {
+            assert_eq!(pair[1].0 - pair[0].1, 4.0);
+        }
+    }
+    #[test]
+    fn expanding_a_card_grows_only_that_card() {
+        let mut fonts = Fonts::load().unwrap();
+        let now: Time = "2026-12-19T20:00:00Z".parse().unwrap();
+        let s = five_pools(now);
+        let theme = Theme::new(false, &[]);
+        let base = PanelStyle::preview(theme);
+        let collapsed = panel_for(&mut fonts, &s, now, 1.0, base);
+        let open = panel_for(
+            &mut fonts,
+            &s,
+            now,
+            1.0,
+            PanelStyle {
+                expanded: Some("codex"),
+                ..base
+            },
+        );
+        let height = |c: &[(f32, f32)], i: usize| c[i].1 - c[i].0;
+        assert!(height(&open.cards, 1) > height(&collapsed.cards, 1));
+        for i in [0, 2, 3, 4] {
+            assert_eq!(height(&open.cards, i), height(&collapsed.cards, i));
+        }
+        // Mid-transition lies strictly between the two states.
+        let half = panel_for(
+            &mut fonts,
+            &s,
+            now,
+            1.0,
+            PanelStyle {
+                expanded: Some("codex"),
+                progress: 0.5,
+                ..base
+            },
+        );
+        let (a, b, c) = (
+            height(&collapsed.cards, 1),
+            height(&half.cards, 1),
+            height(&open.cards, 1),
+        );
+        assert!(a < b && b < c, "{a} {b} {c}");
+        // A closing card shrinks as progress grows.
+        let closing = panel_for(
+            &mut fonts,
+            &s,
+            now,
+            1.0,
+            PanelStyle {
+                closing: Some("codex"),
+                progress: 0.5,
+                ..base
+            },
+        );
+        assert_eq!(height(&closing.cards, 1), b);
+    }
+    #[test]
+    fn panel_scales_with_dpi_and_hides_details_when_collapsed() {
+        let mut fonts = Fonts::load().unwrap();
+        let now: Time = "2026-12-19T20:00:00Z".parse().unwrap();
+        let s = five_pools(now);
+        let theme = Theme::new(true, &[]);
+        let one = panel_for(&mut fonts, &s, now, 1.0, PanelStyle::preview(theme));
+        let one_half = panel_for(&mut fonts, &s, now, 1.5, PanelStyle::preview(theme));
+        assert_eq!(one_half.image.width(), 540);
+        let ratio = one_half.image.height() as f32 / one.image.height() as f32;
+        assert!((ratio - 1.5).abs() < 0.02, "{ratio}");
+    }
+    #[test]
+    fn plan_and_pace_subtitle_is_plain_text() {
+        let now: Time = "2026-12-19T20:00:00Z".parse().unwrap();
+        assert_eq!(plan_label("max"), "Max");
+        assert_eq!(plan_label("Google AI Pro"), "Google AI Pro");
+        assert_eq!(plan_label(""), "");
+        let pool = Pool {
+            key: "claude".into(),
+            plan: "max".into(),
+            ..Default::default()
+        };
+        assert_eq!(subtitle(&pool, now).as_deref(), Some("Max"));
+        assert_eq!(subtitle(&Pool::default(), now), None);
+    }
+    #[test]
+    fn unknown_headline_is_not_a_number() {
+        let now: Time = "2026-12-19T20:00:00Z".parse().unwrap();
+        let theme = Theme::new(false, &[]);
+        let pool = Pool {
+            key: "claude".into(),
+            windows: vec![model::Window {
+                name: "5-hour".into(),
+                used: Some(10.0),
+                unknown: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let head = headline(&pool, theme, now);
+        assert_eq!(head.text, i18n::t("unknown"));
+        assert_eq!(head.color, theme.unknown);
     }
     #[test]
     fn credit_balance_icon_labels() {

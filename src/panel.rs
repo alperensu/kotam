@@ -21,8 +21,9 @@ use windows::{
             Controls::MARGINS,
             HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
             Input::KeyboardAndMouse::{
-                GetAsyncKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
-                VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
+                GetAsyncKeyState, GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+                VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_RETURN,
+                VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_XBUTTON1, VK_XBUTTON2,
             },
             WindowsAndMessaging::*,
         },
@@ -38,8 +39,12 @@ pub const FADE: usize = 6;
 pub const FOCUS_LOST: usize = 7;
 pub const ESCAPE: usize = 8;
 pub const POLL: usize = 9;
+pub const KEY: usize = 10;
+pub const EXPAND: usize = 11;
+pub const ACTIVATION: usize = 12;
 const FADE_TIMER: usize = 1;
 const POLL_TIMER: usize = 2;
+const EXPAND_TIMER: usize = 3;
 const OPEN_GRACE: Duration = Duration::from_millis(300);
 const CLASS: windows::core::PCWSTR = w!("KotamPanel");
 #[derive(Clone, Copy)]
@@ -280,9 +285,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 mark_seen_foreground(hwnd);
                 let _ = set_poll_timer(hwnd, false);
             }
+            // The background (acrylic vs. solid) follows the real foreground state.
+            post(ACTIVATION, hwnd.0 as isize);
             LRESULT(0)
         }
         WM_ACTIVATE => {
+            post(ACTIVATION, hwnd.0 as isize);
             let next = relation_of(HWND(lp.0 as *mut _), hwnd);
             let foreground = if next == Relation::Nobody {
                 relation_of(unsafe { GetForegroundWindow() }, hwnd)
@@ -308,6 +316,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize => {
             post(ESCAPE, hwnd.0 as isize);
+            LRESULT(0)
+        }
+        WM_KEYDOWN if is_card_key(wp.0 as u16) => {
+            let shift = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
+            post(KEY, (wp.0 & 0xffff) as isize | (isize::from(shift) << 16));
             LRESULT(0)
         }
         WM_LBUTTONUP => {
@@ -337,6 +350,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         } // WM_MOUSELEAVE
         WM_TIMER if wp.0 == FADE_TIMER => {
             post(FADE, hwnd.0 as isize);
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == EXPAND_TIMER => {
+            post(EXPAND, hwnd.0 as isize);
             LRESULT(0)
         }
         WM_TIMER if wp.0 == POLL_TIMER => {
@@ -436,6 +453,9 @@ impl Surface {
                 len,
             })
         }
+    }
+    pub(crate) fn dc(&self) -> HDC {
+        self.dc
     }
     pub(crate) fn copy(&mut self, image: &Pixmap) {
         self.copy_faded(image, 255, None);
@@ -587,9 +607,74 @@ fn configure_backdrop(hwnd: HWND) -> bool {
     }
 }
 
+/// Keys that move the card focus or toggle a card.
+fn is_card_key(vk: u16) -> bool {
+    [VK_TAB, VK_UP, VK_DOWN, VK_HOME, VK_END, VK_RETURN, VK_SPACE]
+        .iter()
+        .any(|key| key.0 == vk)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CardKey {
+    Focus(usize),
+    Toggle(usize),
+    Ignore,
+}
+
+/// Keyboard navigation over `count` cards: Tab/Shift+Tab and the arrow keys wrap
+/// around, Home/End jump, Enter/Space toggle the focused card.
+fn card_key(vk: u16, shift: bool, current: Option<usize>, count: usize) -> CardKey {
+    if count == 0 {
+        return CardKey::Ignore;
+    }
+    let forward = |current: Option<usize>| current.map_or(0, |i| (i + 1) % count);
+    let backward = |current: Option<usize>| current.map_or(count - 1, |i| (i + count - 1) % count);
+    let key = |k: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY| k.0 == vk;
+    if key(VK_TAB) {
+        CardKey::Focus(if shift {
+            backward(current)
+        } else {
+            forward(current)
+        })
+    } else if key(VK_DOWN) {
+        CardKey::Focus(forward(current))
+    } else if key(VK_UP) {
+        CardKey::Focus(backward(current))
+    } else if key(VK_HOME) {
+        CardKey::Focus(0)
+    } else if key(VK_END) {
+        CardKey::Focus(count - 1)
+    } else if key(VK_RETURN) || key(VK_SPACE) {
+        current
+            .filter(|&i| i < count)
+            .map_or(CardKey::Ignore, CardKey::Toggle)
+    } else {
+        CardKey::Ignore
+    }
+}
+
+/// Top-left of the panel: against the right edge of the work area, 12 px above
+/// the taskbar (or below a top taskbar, beside a left one).
+fn place(work: RECT, monitor: RECT, w: i32, h: i32, gap: i32) -> POINT {
+    let right = work.right - w - gap;
+    let bottom = work.bottom - h - gap;
+    let (x, y) = if work.left > monitor.left {
+        (work.left + gap, bottom)
+    } else if work.right < monitor.right {
+        (right, bottom)
+    } else if work.top > monitor.top {
+        (right, work.top + gap)
+    } else {
+        (right, bottom)
+    };
+    POINT {
+        x: x.clamp(work.left, (work.right - w).max(work.left)),
+        y: y.clamp(work.top, (work.bottom - h).max(work.top)),
+    }
+}
+
 pub struct Panel {
     pub hwnd: HWND,
-    anchor: POINT,
     work: RECT,
     monitor: RECT,
     scale: f32,
@@ -602,15 +687,26 @@ pub struct Panel {
     hover: Option<render::Button>,
     scroll_hover: bool,
     tip: Option<Tooltip>,
+    /// The system acrylic backdrop is available.
     acrylic: bool,
+    /// The panel is the foreground window; DWM paints an inactive window's backdrop flat gray.
+    foreground: bool,
     motion: Motion,
     buttons: u8,
     baseline_foreground: isize,
+    /// Card extents (top, bottom) of the last frame, unscrolled logical pixels.
+    cards: Vec<(f32, f32)>,
+    expanded: Option<String>,
+    collapsing: Option<String>,
+    reveal_start: Option<Instant>,
+    hover_card: Option<usize>,
+    focus: Option<usize>,
 }
 impl Panel {
-    pub fn open(anchor: POINT) -> Result<Self> {
+    pub fn open() -> Result<Self> {
         unsafe {
-            let monitor = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
+            // The panel lives on the primary monitor, like the taskbar widget.
+            let monitor = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
             let mut info = MONITORINFO {
                 cbSize: size_of::<MONITORINFO>() as u32,
                 ..Default::default()
@@ -646,7 +742,6 @@ impl Panel {
             let acrylic = configure_backdrop(hwnd);
             Ok(Self {
                 hwnd,
-                anchor,
                 work: info.rcWork,
                 monitor: info.rcMonitor,
                 scale: dx.max(96) as f32 / 96.0,
@@ -660,9 +755,17 @@ impl Panel {
                 scroll_hover: false,
                 tip: None,
                 acrylic,
+                // Optimistic: the panel is about to be activated; events correct it.
+                foreground: true,
                 motion: Motion::Hidden,
                 buttons: 0,
                 baseline_foreground: 0,
+                cards: Vec::new(),
+                expanded: None,
+                collapsing: None,
+                reveal_start: None,
+                hover_card: None,
+                focus: None,
             })
         }
     }
@@ -683,64 +786,160 @@ impl Panel {
             y: self.pos.y + ((self.footer.top + 8.0) * self.scale) as i32,
         }
     }
-    pub fn set_hover(&mut self, lp: Option<isize>, busy: bool) -> bool {
+    /// Pointer position (client pixels in `lp`) in logical pixels.
+    fn logical(&self, lp: isize) -> (f32, f32) {
+        (
+            (lp as i16) as f32 / self.scale,
+            ((lp >> 16) as i16) as f32 / self.scale,
+        )
+    }
+    fn card_at(&self, lp: isize) -> Option<usize> {
+        let (x, y) = self.logical(lp);
+        if !(12.0..348.0).contains(&x) || y >= self.footer.top {
+            return None;
+        }
+        let y = y + self.scroll;
+        self.cards
+            .iter()
+            .position(|&(top, bottom)| y >= top && y < bottom)
+    }
+    pub fn set_hover(&mut self, fonts: &mut Fonts, lp: Option<isize>, busy: bool) -> bool {
         let hover = lp.and_then(|lp| self.button_hit(lp, busy));
         let scroll = lp.is_some_and(|lp| {
-            let x = (lp as i16) as f32 / self.scale;
-            let y = ((lp >> 16) as i16) as f32 / self.scale;
+            let (x, y) = self.logical(lp);
             self.max_scroll > 0.0 && x >= 348.0 && y < self.footer.top
         });
-        if hover == self.hover && scroll == self.scroll_hover {
+        let card = lp.and_then(|lp| self.card_at(lp));
+        if hover == self.hover && scroll == self.scroll_hover && card == self.hover_card {
             return false;
         }
-        self.tip = None;
-        self.hover = hover;
         self.scroll_hover = scroll;
-        if let Some(button) = hover {
-            let (x, width, label) = match button {
-                render::Button::Refresh => (
-                    self.footer.refresh_x,
-                    self.footer.refresh_width,
-                    crate::i18n::t("refresh"),
-                ),
-                render::Button::Settings => (
-                    self.footer.settings_x,
-                    self.footer.settings_width,
-                    crate::i18n::t("settings_short"),
-                ),
-            };
-            let point = POINT {
-                x: self.pos.x + ((x + width / 2.0) * self.scale) as i32,
-                y: self.pos.y + ((self.footer.top + 8.0) * self.scale) as i32,
-            };
-            self.tip = Tooltip::show(
-                self.hwnd,
-                label,
-                point,
-                theme::current().apps.light,
-                self.scale,
-            )
-            .ok();
+        self.hover_card = card;
+        if hover != self.hover {
+            self.tip = None;
+            self.hover = hover;
+            if let Some(button) = hover {
+                let (x, width, label) = match button {
+                    render::Button::Refresh => (
+                        self.footer.refresh_x,
+                        self.footer.refresh_width,
+                        crate::i18n::t("refresh"),
+                    ),
+                    render::Button::Settings => (
+                        self.footer.settings_x,
+                        self.footer.settings_width,
+                        crate::i18n::t("settings_short"),
+                    ),
+                };
+                let px = |v: f32| (v * self.scale) as i32;
+                let target = RECT {
+                    left: self.pos.x + px(x),
+                    top: self.pos.y + px(self.footer.top + 8.0),
+                    right: self.pos.x + px(x + width),
+                    bottom: self.pos.y + px(self.footer.top + 40.0),
+                };
+                self.tip = Tooltip::show(
+                    fonts,
+                    label,
+                    target,
+                    px(4.0),
+                    theme::current().apps.light,
+                    self.scale,
+                )
+                .ok();
+            }
         }
         true
     }
-    fn position(&self, w: i32, h: i32) -> POINT {
-        let r = self.work;
-        let m = self.monitor;
-        let gap = (12.0 * self.scale).round() as i32;
-        let (x, y) = if r.left > m.left {
-            (r.left + gap, self.anchor.y - h / 2)
-        } else if r.right < m.right {
-            (r.right - w - gap, self.anchor.y - h / 2)
-        } else if r.top > m.top {
-            (self.anchor.x - w / 2, r.top + gap)
-        } else {
-            (self.anchor.x - w / 2, r.bottom - h - gap)
+    /// Mouse click on a card: expands it (collapsing the open one) or collapses it.
+    pub fn click_card(&mut self, lp: isize, s: &Snapshot) -> bool {
+        let Some(key) = self
+            .card_at(lp)
+            .and_then(|i| s.pools.get(i))
+            .map(|p| p.key.clone())
+        else {
+            return false;
         };
-        POINT {
-            x: x.clamp(r.left, (r.right - w - gap).max(r.left)),
-            y: y.clamp(r.top, (r.bottom - h).max(r.top)),
+        self.focus = None;
+        self.toggle_card(key);
+        true
+    }
+    /// Keyboard: Tab/arrows move the focus ring, Enter/Space toggle the focused card.
+    pub fn key(&mut self, value: isize, s: &Snapshot) -> bool {
+        let (vk, shift) = ((value & 0xffff) as u16, value >> 16 != 0);
+        self.tip = None;
+        match card_key(vk, shift, self.focus, s.pools.len()) {
+            CardKey::Focus(i) => {
+                self.focus = Some(i);
+                self.scroll_focus_into_view();
+                true
+            }
+            CardKey::Toggle(i) => {
+                if let Some(pool) = s.pools.get(i) {
+                    self.toggle_card(pool.key.clone());
+                }
+                true
+            }
+            CardKey::Ignore => false,
         }
+    }
+    fn scroll_focus_into_view(&mut self) {
+        let Some((top, bottom)) = self.focus.and_then(|i| self.cards.get(i).copied()) else {
+            return;
+        };
+        let view = self.footer.top;
+        if top - 12.0 < self.scroll {
+            self.scroll = top - 12.0;
+        } else if bottom + 12.0 > self.scroll + view {
+            self.scroll = bottom + 12.0 - view;
+        }
+        self.scroll = self.scroll.clamp(0.0, self.max_scroll);
+    }
+    fn toggle_card(&mut self, key: String) {
+        let open = self.expanded.take();
+        if open.as_deref() != Some(key.as_str()) {
+            self.expanded = Some(key);
+        }
+        self.collapsing = open;
+        self.reveal_start = Some(Instant::now());
+        unsafe {
+            let _ = SetTimer(Some(self.hwnd), EXPAND_TIMER, 16, None);
+        }
+    }
+    /// Advances the expand/collapse transition; true while it is still running.
+    pub fn animation_step(&mut self) -> bool {
+        if self
+            .reveal_start
+            .is_some_and(|t| t.elapsed().as_secs_f32() * 1000.0 >= render::REVEAL_MS)
+        {
+            self.reveal_start = None;
+            self.collapsing = None;
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), EXPAND_TIMER);
+            }
+        }
+        self.reveal_start.is_some()
+    }
+    /// Re-reads whether the panel is the foreground window; true when that changed
+    /// (the background switches between acrylic and opaque).
+    pub fn sync_foreground(&mut self) -> bool {
+        let foreground = unsafe { GetForegroundWindow() } == self.hwnd;
+        let changed = foreground != self.foreground;
+        self.foreground = foreground;
+        changed
+    }
+    /// Acrylic only while foreground: DWM draws an inactive window's backdrop flat gray.
+    fn blur(&self) -> bool {
+        self.acrylic && self.foreground
+    }
+    fn position(&self, w: i32, h: i32) -> POINT {
+        place(
+            self.work,
+            self.monitor,
+            w,
+            h,
+            (12.0 * self.scale).round() as i32,
+        )
     }
     pub fn redraw(
         &mut self,
@@ -749,7 +948,10 @@ impl Panel {
         history: &[History],
         busy: bool,
     ) -> Result<()> {
-        let height = (self.work.bottom - self.work.top) as f32 * 0.85 / self.scale;
+        let height = (self.work.bottom - self.work.top) as f32 * 0.70 / self.scale;
+        let progress = self.reveal_start.map_or(1.0, |t| {
+            easing(t.elapsed().as_secs_f32() * 1000.0 / render::REVEAL_MS)
+        });
         let frame = render::panel(
             fonts,
             s,
@@ -761,14 +963,20 @@ impl Panel {
             busy,
             render::PanelStyle {
                 theme: theme::current().apps,
-                acrylic: self.acrylic,
+                acrylic: self.blur(),
                 hover: self.hover,
                 scroll_hover: self.scroll_hover,
+                hover_card: self.hover_card,
+                focus: self.focus.filter(|&i| i < s.pools.len()),
+                expanded: self.expanded.as_deref(),
+                closing: self.collapsing.as_deref(),
+                progress,
             },
         )?;
         self.max_scroll = frame.max_scroll;
         self.scroll = self.scroll.min(self.max_scroll);
         self.footer = frame.footer;
+        self.cards = frame.cards;
         let (w, h) = (frame.image.width(), frame.image.height());
         self.pos = self.position(w as i32, h as i32);
         if self.surface.as_ref().is_none_or(|s| s.w != w || s.h != h) {
@@ -933,10 +1141,10 @@ impl Panel {
         } else {
             0
         };
+        let base = (!self.blur()).then_some(theme::current().apps.base);
         let (Some(image), Some(surface)) = (&self.image, &mut self.surface) else {
             return Ok(());
         };
-        let base = (!self.acrylic).then_some(theme::current().apps.base);
         surface.copy_faded(image, (progress * 255.0).round() as u8, base);
         unsafe {
             SetWindowPos(
@@ -978,6 +1186,7 @@ impl Drop for Panel {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), FADE_TIMER);
             let _ = KillTimer(Some(self.hwnd), POLL_TIMER);
+            let _ = KillTimer(Some(self.hwnd), EXPAND_TIMER);
             if window_state(self.hwnd).is_some() {
                 WINDOW_STATE.set(None);
             }
@@ -1108,6 +1317,79 @@ mod tests {
         // Another process or thread in front closes it.
         assert_eq!(menu_end_step(Foreign), MenuEndStep::Lost);
         assert_eq!(menu_end_step(Explorer), MenuEndStep::Lost);
+    }
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn panel_hugs_the_right_edge_above_a_bottom_taskbar() {
+        let monitor = rect(0, 0, 1920, 1080);
+        let work = rect(0, 0, 1920, 1032);
+        let p = place(work, monitor, 360, 500, 12);
+        assert_eq!((p.x, p.y), (1920 - 360 - 12, 1032 - 500 - 12));
+        // No taskbar edge (auto-hide): still bottom right of the work area.
+        let p = place(monitor, monitor, 360, 500, 12);
+        assert_eq!((p.x, p.y), (1548, 1080 - 500 - 12));
+    }
+
+    #[test]
+    fn panel_follows_the_taskbar_edge() {
+        let monitor = rect(0, 0, 1920, 1080);
+        // Top taskbar: below it, still right aligned.
+        let top = place(rect(0, 48, 1920, 1080), monitor, 360, 400, 12);
+        assert_eq!((top.x, top.y), (1548, 60));
+        // Left taskbar: next to it at the bottom.
+        let left = place(rect(64, 0, 1920, 1080), monitor, 360, 400, 12);
+        assert_eq!((left.x, left.y), (76, 1080 - 400 - 12));
+        // Right taskbar: against it, bottom aligned.
+        let right = place(rect(0, 0, 1856, 1080), monitor, 360, 400, 12);
+        assert_eq!((right.x, right.y), (1856 - 360 - 12, 1080 - 400 - 12));
+    }
+
+    #[test]
+    fn panel_position_at_150_percent_dpi() {
+        // 2560x1440 at 150%: 3840x2160 physical, 96 px taskbar, 18 px gap, 540 px wide.
+        let monitor = rect(0, 0, 3840, 2160);
+        let work = rect(0, 0, 3840, 2064);
+        let p = place(work, monitor, 540, 760, 18);
+        assert_eq!((p.x, p.y), (3840 - 540 - 18, 2064 - 760 - 18));
+        // Taller than the work area: pinned to its top edge, never off screen.
+        let tall = place(work, monitor, 540, 5000, 18);
+        assert_eq!(tall.y, 0);
+        // A second monitor to the left keeps its own coordinates.
+        let monitor = rect(-1920, 0, 0, 1080);
+        let p = place(rect(-1920, 0, 0, 1032), monitor, 360, 400, 12);
+        assert_eq!((p.x, p.y), (-360 - 12, 1032 - 400 - 12));
+    }
+
+    #[test]
+    fn keyboard_moves_focus_between_cards_and_toggles() {
+        let key = |vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY, shift, cur| {
+            card_key(vk.0, shift, cur, 3)
+        };
+        assert_eq!(key(VK_TAB, false, None), CardKey::Focus(0));
+        assert_eq!(key(VK_TAB, false, Some(0)), CardKey::Focus(1));
+        assert_eq!(key(VK_TAB, false, Some(2)), CardKey::Focus(0));
+        assert_eq!(key(VK_TAB, true, None), CardKey::Focus(2));
+        assert_eq!(key(VK_TAB, true, Some(0)), CardKey::Focus(2));
+        assert_eq!(key(VK_DOWN, false, Some(1)), CardKey::Focus(2));
+        assert_eq!(key(VK_UP, false, Some(1)), CardKey::Focus(0));
+        assert_eq!(key(VK_HOME, false, Some(2)), CardKey::Focus(0));
+        assert_eq!(key(VK_END, false, Some(0)), CardKey::Focus(2));
+        assert_eq!(key(VK_RETURN, false, Some(1)), CardKey::Toggle(1));
+        assert_eq!(key(VK_SPACE, false, Some(2)), CardKey::Toggle(2));
+        // Nothing focused or out of range: Enter/Space do nothing.
+        assert_eq!(key(VK_RETURN, false, None), CardKey::Ignore);
+        assert_eq!(key(VK_SPACE, false, Some(7)), CardKey::Ignore);
+        assert_eq!(card_key(VK_TAB.0, false, None, 0), CardKey::Ignore);
+        assert!(is_card_key(VK_TAB.0) && !is_card_key(0x41));
     }
 
     #[test]
