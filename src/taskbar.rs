@@ -239,8 +239,10 @@ pub fn start(events: Events) {
             {
                 thread::sleep(Duration::from_secs(3));
             }
-            PENDING.store(false, Ordering::Release);
+            // Drain first, then clear the flag: a nudge sent after the flag is
+            // cleared must reach the channel and never be drained away.
             while woken.try_recv().is_ok() {}
+            PENDING.store(false, Ordering::Release);
         }
         drop(automation);
         if initialized {

@@ -22,7 +22,7 @@ use windows::{
                 MONITORINFO, MonitorFromRect, PAINTSTRUCT, SRCCOPY,
             },
         },
-        System::LibraryLoader::GetModuleHandleW,
+        System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
         UI::WindowsAndMessaging::*,
     },
     core::{PCWSTR, w},
@@ -270,6 +270,21 @@ pub fn place(target: RECT, size: (i32, i32), gap: i32, work: RECT) -> POINT {
     }
 }
 
+/// A live window of the tooltip class created by this thread.
+fn is_own_class_on_this_thread(hwnd: HWND) -> bool {
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return false;
+        }
+        let mut name = [0u16; 16];
+        let len = GetClassNameW(hwnd, &mut name);
+        let expected: Vec<u16> = "KotamTooltip".encode_utf16().collect();
+        len > 0
+            && name[..len as usize] == expected[..]
+            && GetWindowThreadProcessId(hwnd, None) == GetCurrentThreadId()
+    }
+}
+
 pub struct Tooltip {
     hwnd: HWND,
     serial: u64,
@@ -364,7 +379,13 @@ impl Drop for Tooltip {
         unsafe {
             // Another process may have destroyed the window already, and the
             // handle may belong to a newer window now: act only on our own record.
-            let own = paint_of(self.hwnd).is_some_and(|p| p.serial == self.serial);
+            // A forged WM_NCDESTROY can erase the record while the window lives:
+            // with no record at all, a live window of our class on this thread
+            // is still ours. A record with another serial is a newer tooltip.
+            let own = match paint_of(self.hwnd) {
+                Some(p) => p.serial == self.serial,
+                None => is_own_class_on_this_thread(self.hwnd),
+            };
             if own && IsWindow(Some(self.hwnd)).as_bool() {
                 let _ = KillTimer(Some(self.hwnd), SHOW_TIMER);
                 let _ = DestroyWindow(self.hwnd);

@@ -801,8 +801,15 @@ impl<'a> Draw<'a> {
             self.graph(&trend, y);
             y += 24.0;
         }
+        let mut seen: Vec<String> = Vec::new();
         for (i, warning) in p.warnings.iter().enumerate() {
-            if i == 0 && !first_warning_cut {
+            let text = i18n::warning(&p.key, warning);
+            // Blank text is dropped; a repeated (e.g. fixed "unrecognised") line shows once.
+            let repeated = text.is_empty() || seen.contains(&text);
+            if !repeated {
+                seen.push(text.clone());
+            }
+            if repeated || (i == 0 && !first_warning_cut) {
                 continue;
             }
             let color = if needs_action(warning) {
@@ -810,7 +817,7 @@ impl<'a> Draw<'a> {
             } else {
                 tertiary
             };
-            note!(i18n::warning(&p.key, warning), color, WARNING_LINES);
+            note!(text, color, WARNING_LINES);
         }
         if let Some(age) = p
             .observed
@@ -893,8 +900,12 @@ impl<'a> Draw<'a> {
         y += header + 8.0;
         y = self.rows(p, now, y);
         let mut first_cut = false;
-        if let Some(warning) = p.warnings.first() {
-            let text = i18n::warning(&p.key, warning);
+        if let Some((warning, text)) = p
+            .warnings
+            .first()
+            .map(|w| (w, i18n::warning(&p.key, w)))
+            .filter(|(_, t)| !t.is_empty())
+        {
             first_cut = self.fonts.width(&text, 12.0, 400.0) > INNER_W;
             let text = self.fit(&text, 12.0, 400.0, INNER_W);
             let color = if needs_action(warning) {

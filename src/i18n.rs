@@ -262,7 +262,22 @@ pub fn notice(label: &str, threshold: Option<u32>) -> String {
     }
 }
 pub fn warning(key: &str, s: &str) -> String {
+    // Cut before any copy, so a huge custom warning costs a bounded amount.
+    let s = clip_bytes(s, UNKNOWN_WARNING_BYTES);
     let lower = s.to_ascii_lowercase();
+    if let Some(status) = lower
+        .strip_prefix("http ")
+        .filter(|n| !n.is_empty() && n.len() <= 3 && n.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|n| n.parse::<u16>().ok())
+        .filter(|n| *n != 429)
+    {
+        return match (current(), status) {
+            (Lang::Tr, 500..) => format!("Sunucu hatası (HTTP {status})"),
+            (Lang::Tr, _) => format!("İstek reddedildi (HTTP {status})"),
+            (Lang::En, 500..) => format!("Server error (HTTP {status})"),
+            (Lang::En, _) => format!("Request rejected (HTTP {status})"),
+        };
+    }
     if let Some(minutes) = lower
         .strip_prefix("claude rate limited; retry in ")
         .and_then(|s| s.strip_suffix(" min"))
@@ -388,6 +403,11 @@ pub fn warning(key: &str, s: &str) -> String {
         ("Komut başarısız", "Command failed")
     } else if lower == "request timed out" {
         ("Zaman aşımı", "Request timed out")
+    } else if lower == "session scan limit reached" {
+        (
+            "Oturum dosyaları çok fazla; tarama sınıra ulaştı",
+            "Too many session files; scan limit reached",
+        )
     } else if lower == "network unavailable" {
         ("Ağ erişilemiyor", "Network unavailable")
     } else {
@@ -401,6 +421,26 @@ const UNKNOWN_WARNING_CHARS: usize = 160;
 /// Most input bytes a custom-command warning is read from.
 const UNKNOWN_WARNING_BYTES: usize = 4096;
 
+/// The longest prefix of `s` that fits `max` bytes and ends on a character boundary.
+fn clip_bytes(s: &str, max: usize) -> &str {
+    let mut end = s.len().min(max);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Unicode format (Cf) characters: bidirectional controls, zero-width and
+/// joiner characters, byte-order marks and tag characters. They are invisible
+/// and can reorder or hide text, so they are dropped from custom warnings.
+fn is_invisible_format(c: char) -> bool {
+    matches!(c as u32,
+        0x00AD | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F | 0x0890..=0x0891 | 0x08E2
+        | 0x180E | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F | 0xFEFF
+        | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD | 0x13430..=0x1343F | 0x1BCA0..=0x1BCA3
+        | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F)
+}
+
 /// Text of a warning that has no translation. Built-in providers can echo
 /// paths or credentials, so their raw text is never shown; a custom command's
 /// text is the user's own and shown with printable characters only.
@@ -413,12 +453,9 @@ fn unknown_warning(key: &str, s: &str) -> String {
             )
             .into();
     }
-    let mut end = s.len().min(UNKNOWN_WARNING_BYTES);
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    let clean: String = s[..end]
+    let clean: String = clip_bytes(s, UNKNOWN_WARNING_BYTES)
         .chars()
+        .filter(|c| !is_invisible_format(*c))
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     let clean = clean.trim();
@@ -514,6 +551,43 @@ mod tests {
         // The byte limit lands inside a multi-byte character.
         let edge = format!("{}😀tail", "a".repeat(UNKNOWN_WARNING_BYTES - 2));
         assert!(warning("my", &edge).chars().count() <= UNKNOWN_WARNING_CHARS);
+    }
+    #[test]
+    fn http_and_scan_limit_warnings_are_translated() {
+        for text in ["HTTP 500", "HTTP 503", "HTTP 404", "http 401"] {
+            let shown = warning("codex", text);
+            assert!(shown.contains("HTTP"), "{shown}");
+            assert!(!shown.starts_with("The provider") && !shown.starts_with("Sağlayıcıdan"));
+        }
+        assert!(warning("claude", "HTTP 502").contains("502"));
+        assert!(warning("meshy", "HTTP 429").contains("429"));
+        let scan = warning("codex", "session scan limit reached");
+        assert!(scan.contains("limit") || scan.contains("sınıra"));
+        assert!(!scan.contains("tanınmayan") && !scan.contains("unrecognised"));
+        // Not a plain status code: stays an unrecognised built-in warning.
+        let odd = warning("claude", "HTTP 99999 x");
+        assert!(
+            odd == "Sağlayıcıdan tanınmayan bir uyarı geldi" || odd.starts_with("The provider")
+        );
+    }
+    #[test]
+    fn custom_warning_drops_invisible_and_blank() {
+        let bidi = "ok\u{202E}evil\u{2066}\u{2069}\u{200B}\u{200F}\u{061C}\u{FEFF}\u{200D}!";
+        assert_eq!(warning("my", bidi), "okevil!");
+        assert_eq!(warning("my", "\u{200B}\u{202E} \t\u{2066}"), "");
+        assert_eq!(warning("my", "   "), "");
+    }
+    #[test]
+    fn warning_input_is_cut_before_matching() {
+        // A built-in phrase beyond the byte limit is never seen.
+        let late = format!(
+            "{}live fetch failed",
+            " ".repeat(UNKNOWN_WARNING_BYTES + 10)
+        );
+        let shown = warning("claude", &late);
+        assert!(
+            shown == "Sağlayıcıdan tanınmayan bir uyarı geldi" || shown.starts_with("The provider")
+        );
     }
     #[test]
     fn language_and_formats() {
