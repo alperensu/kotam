@@ -49,6 +49,8 @@ struct WindowState {
     opened_at: Option<Instant>,
     menu_open: bool,
     closing: bool,
+    /// One-way: set once `GetForegroundWindow()` was really the panel.
+    seen_foreground: bool,
 }
 thread_local! {
     static WINDOW_STATE: Cell<Option<WindowState>> = const { Cell::new(None) };
@@ -121,18 +123,43 @@ enum Deactivation {
     Keep,
     /// Explorer's taskbar thread grabbed it during the opening grace period.
     Retry,
+    /// Nobody to judge by (NULL activated window and NULL foreground): the poll decides.
+    Wait,
     Close,
 }
 
-/// `WA_INACTIVE` decision. `next` is the window being activated.
-fn deactivation(elapsed: Duration, next: Relation, menu_open: bool) -> Deactivation {
-    if menu_open || matches!(next, Relation::Panel | Relation::OwnThread) {
+/// `WA_INACTIVE` decision. `next` is the window being activated; `foreground` is
+/// the current `GetForegroundWindow()` relation, used only when `next` is NULL
+/// (cross-process switches report no activated window).
+fn deactivation(
+    elapsed: Duration,
+    next: Relation,
+    foreground: Relation,
+    menu_open: bool,
+) -> Deactivation {
+    let judged = if next == Relation::Nobody {
+        foreground
+    } else {
+        next
+    };
+    if menu_open || matches!(judged, Relation::Panel | Relation::OwnThread) {
         Deactivation::Keep
-    } else if elapsed < OPEN_GRACE && matches!(next, Relation::Explorer | Relation::Nobody) {
+    } else if judged == Relation::Nobody {
+        Deactivation::Wait
+    } else if elapsed < OPEN_GRACE && judged == Relation::Explorer {
         Deactivation::Retry
     } else {
         Deactivation::Close
     }
+}
+
+/// The opening foreground window is exempt only until the panel was really foreground once.
+fn baseline_exempt(at_baseline: bool, seen_foreground: bool) -> bool {
+    at_baseline && !seen_foreground
+}
+
+fn mark_seen_foreground(hwnd: HWND) {
+    change_window_state(hwnd, |state| state.seen_foreground = true);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -178,10 +205,22 @@ pub enum MenuEnd {
     Lost,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MenuEndStep {
+    Lost,
+    Activate,
+    /// NULL foreground: stay open, keep polling, do not activate.
+    Hold,
+}
+
 /// Esc or a command keeps the panel open as long as the foreground is still ours;
 /// the cursor position plays no role.
-fn menu_end_lost(foreground: Relation) -> bool {
-    matches!(foreground, Relation::Foreign | Relation::Explorer)
+fn menu_end_step(foreground: Relation) -> MenuEndStep {
+    match foreground {
+        Relation::Foreign | Relation::Explorer => MenuEndStep::Lost,
+        Relation::Nobody => MenuEndStep::Hold,
+        Relation::Panel | Relation::OwnThread => MenuEndStep::Activate,
+    }
 }
 
 fn set_poll_timer(hwnd: HWND, run: bool) -> bool {
@@ -226,18 +265,24 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             // A local activation alone is not the foreground: keep polling until
             // GetForegroundWindow() really is the panel.
             if unsafe { GetForegroundWindow() } == hwnd {
+                mark_seen_foreground(hwnd);
                 let _ = set_poll_timer(hwnd, false);
             }
             LRESULT(0)
         }
         WM_ACTIVATE => {
             let next = relation_of(HWND(lp.0 as *mut _), hwnd);
+            let foreground = if next == Relation::Nobody {
+                relation_of(unsafe { GetForegroundWindow() }, hwnd)
+            } else {
+                next
+            };
             if let Some(state) = window_state(hwnd)
                 && let Some(opened_at) = state.opened_at
             {
-                match deactivation(opened_at.elapsed(), next, state.menu_open) {
+                match deactivation(opened_at.elapsed(), next, foreground, state.menu_open) {
                     Deactivation::Close => post(FOCUS_LOST, hwnd.0 as isize),
-                    Deactivation::Retry | Deactivation::Keep => {}
+                    Deactivation::Retry | Deactivation::Wait | Deactivation::Keep => {}
                 }
                 if should_poll(false, state.closing) {
                     let _ = set_poll_timer(hwnd, true);
@@ -584,6 +629,7 @@ impl Panel {
                 opened_at: None,
                 menu_open: false,
                 closing: false,
+                seen_foreground: false,
             }));
             let acrylic = configure_backdrop(hwnd);
             Ok(Self {
@@ -738,6 +784,9 @@ impl Panel {
             let _ = ShowWindow(self.hwnd, SW_SHOW);
             // True only when GetForegroundWindow() really is the panel.
             let foreground = self.activate();
+            if foreground {
+                mark_seen_foreground(self.hwnd);
+            }
             anyhow::ensure!(
                 set_poll_timer(self.hwnd, should_poll(foreground, false)),
                 "Panel odak zamanlayıcısı oluşturulamadı"
@@ -768,10 +817,11 @@ impl Panel {
             .map_or(Duration::MAX, |opened_at| opened_at.elapsed());
         let step = |panel: &Self| {
             let fg = unsafe { GetForegroundWindow() };
+            let seen = window_state(panel.hwnd).is_some_and(|state| state.seen_foreground);
             poll_step(
                 elapsed,
                 relation_of(fg, panel.hwnd),
-                fg.0 as isize == panel.baseline_foreground,
+                baseline_exempt(fg.0 as isize == panel.baseline_foreground, seen),
             )
         };
         let mut verdict = step(self);
@@ -784,6 +834,7 @@ impl Panel {
         }
         match verdict {
             PollStep::Stop => {
+                mark_seen_foreground(self.hwnd);
                 let _ = set_poll_timer(self.hwnd, false);
                 return false;
             }
@@ -812,10 +863,14 @@ impl Panel {
     pub fn end_menu(&mut self) -> MenuEnd {
         change_window_state(self.hwnd, |state| state.menu_open = false);
         let fg = unsafe { GetForegroundWindow() };
-        if menu_end_lost(relation_of(fg, self.hwnd)) {
+        let step = menu_end_step(relation_of(fg, self.hwnd));
+        if step == MenuEndStep::Lost {
             return MenuEnd::Lost;
         }
-        let foreground = self.activate();
+        let foreground = step == MenuEndStep::Activate && self.activate();
+        if foreground {
+            mark_seen_foreground(self.hwnd);
+        }
         let _ = set_poll_timer(self.hwnd, should_poll(foreground, self.closing()));
         if foreground {
             MenuEnd::Active
@@ -952,15 +1007,45 @@ mod tests {
     #[test]
     fn deactivation_grace_boundary() {
         use Relation::*;
-        assert_eq!(deactivation(MS(299), Explorer, false), Deactivation::Retry);
-        assert_eq!(deactivation(MS(300), Explorer, false), Deactivation::Close);
-        assert_eq!(deactivation(MS(299), Nobody, false), Deactivation::Retry);
-        assert_eq!(deactivation(MS(300), Nobody, false), Deactivation::Close);
-        assert_eq!(deactivation(MS(10), Foreign, false), Deactivation::Close);
-        assert_eq!(deactivation(MS(900), Foreign, false), Deactivation::Close);
-        assert_eq!(deactivation(MS(10), OwnThread, false), Deactivation::Keep);
-        assert_eq!(deactivation(MS(900), OwnThread, false), Deactivation::Keep);
-        assert_eq!(deactivation(MS(900), Foreign, true), Deactivation::Keep);
+        let d = |ms, next, fg, menu| deactivation(MS(ms), next, fg, menu);
+        assert_eq!(d(299, Explorer, Explorer, false), Deactivation::Retry);
+        assert_eq!(d(300, Explorer, Explorer, false), Deactivation::Close);
+        assert_eq!(d(10, Foreign, Foreign, false), Deactivation::Close);
+        assert_eq!(d(900, Foreign, Foreign, false), Deactivation::Close);
+        assert_eq!(d(10, OwnThread, OwnThread, false), Deactivation::Keep);
+        assert_eq!(d(900, OwnThread, OwnThread, false), Deactivation::Keep);
+        assert_eq!(d(900, Foreign, Foreign, true), Deactivation::Keep);
+    }
+
+    #[test]
+    fn deactivation_with_null_next_uses_foreground() {
+        use Relation::*;
+        let d = |ms, fg| deactivation(MS(ms), Nobody, fg, false);
+        // Foreign foreground (also the opening window) closes even inside the grace.
+        assert_eq!(d(10, Foreign), Deactivation::Close);
+        assert_eq!(d(900, Foreign), Deactivation::Close);
+        // Explorer: retry in grace, then close.
+        assert_eq!(d(299, Explorer), Deactivation::Retry);
+        assert_eq!(d(300, Explorer), Deactivation::Close);
+        // NULL foreground: leave it to the poll.
+        assert_eq!(d(10, Nobody), Deactivation::Wait);
+        assert_eq!(d(900, Nobody), Deactivation::Wait);
+        assert_eq!(d(10, Panel), Deactivation::Keep);
+        assert_eq!(d(10, OwnThread), Deactivation::Keep);
+    }
+
+    #[test]
+    fn baseline_exemption_ends_once_panel_was_foreground() {
+        use Relation::*;
+        assert!(baseline_exempt(true, false));
+        assert!(!baseline_exempt(true, true));
+        assert!(!baseline_exempt(false, false));
+        // Back on the opening window after the panel was foreground: close.
+        let exempt = baseline_exempt(true, true);
+        assert_eq!(poll_step(MS(900), Foreign, exempt), PollStep::Close);
+        // Before it ever was foreground the exemption holds.
+        let exempt = baseline_exempt(true, false);
+        assert_eq!(poll_step(MS(900), Foreign, exempt), PollStep::Wait);
     }
 
     #[test]
@@ -996,12 +1081,13 @@ mod tests {
     fn menu_end_decision() {
         use Relation::*;
         // Esc or a command with our own process in front keeps the panel open.
-        assert!(!menu_end_lost(Panel));
-        assert!(!menu_end_lost(Nobody));
-        assert!(!menu_end_lost(OwnThread));
+        assert_eq!(menu_end_step(Panel), MenuEndStep::Activate);
+        assert_eq!(menu_end_step(OwnThread), MenuEndStep::Activate);
+        // NULL foreground: stay open, no activate, polling continues.
+        assert_eq!(menu_end_step(Nobody), MenuEndStep::Hold);
         // Another process or thread in front closes it.
-        assert!(menu_end_lost(Foreign));
-        assert!(menu_end_lost(Explorer));
+        assert_eq!(menu_end_step(Foreign), MenuEndStep::Lost);
+        assert_eq!(menu_end_step(Explorer), MenuEndStep::Lost);
     }
 
     #[test]
