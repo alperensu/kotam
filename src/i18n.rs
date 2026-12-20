@@ -399,45 +399,191 @@ pub fn warning(s: &str) -> String {
 /// Longest text an unrecognised provider warning may show.
 const UNKNOWN_WARNING_CHARS: usize = 160;
 
-/// A token that looks like a file path (drive letter, UNC, rooted or home path).
-fn path_like(token: &str) -> bool {
-    let b = token.as_bytes();
-    (token.len() > 1 && token.starts_with(['\\', '/']))
-        || token.starts_with("~/")
-        || token.starts_with("~\\")
-        || (b.len() >= 3
-            && b[0].is_ascii_alphabetic()
-            && b[1] == b':'
-            && matches!(b[2], b'\\' | b'/'))
+const OPENERS: &[char] = &['"', '\'', '`', '(', '[', '{', '<'];
+/// Words whose following value is a credential.
+const CREDENTIAL_WORDS: [&str; 9] = [
+    "bearer",
+    "token",
+    "key",
+    "secret",
+    "password",
+    "passwd",
+    "apikey",
+    "authorization",
+    "credential",
+];
+
+fn is_credential_word(word: &str) -> bool {
+    let word = word.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    CREDENTIAL_WORDS
+        .iter()
+        .any(|w| word.eq_ignore_ascii_case(w))
 }
 
-/// A token holding a 24+ character run of letters and digits (key, token, hash).
-fn secret_like(token: &str) -> bool {
-    let mut run = 0;
-    token.chars().any(|c| {
-        run = if c.is_ascii_alphanumeric() {
-            run + 1
-        } else {
-            0
-        };
-        run >= 24
+/// A `C:\` or `C:/` drive prefix anywhere in the token (not inside a word).
+fn has_drive(token: &str) -> bool {
+    let b = token.as_bytes();
+    b.windows(3).enumerate().any(|(i, w)| {
+        w[0].is_ascii_alphabetic()
+            && w[1] == b':'
+            && matches!(w[2], b'\\' | b'/')
+            && (i == 0 || !b[i - 1].is_ascii_alphanumeric())
     })
 }
 
-/// Text of a warning that has no translation: paths and token-like strings become
-/// "…" and the result is cut to [`UNKNOWN_WARNING_CHARS`] characters.
+/// `%NAME%` or `$NAME` environment references that expand to a path.
+fn has_env_path(token: &str) -> bool {
+    let b = token.as_bytes();
+    let percent = b.iter().enumerate().any(|(i, &c)| {
+        c == b'%'
+            && b[i + 1..].iter().position(|&d| d == b'%').is_some_and(|n| {
+                n > 0
+                    && b[i + 1..i + 1 + n]
+                        .iter()
+                        .all(|d| d.is_ascii_alphanumeric() || *d == b'_')
+            })
+    });
+    percent || (token.contains('$') && token.contains(['\\', '/']))
+}
+
+/// A token that looks like a file path (drive letter, UNC, rooted, home or
+/// relative path, environment path, `file:` URL or a path with several separators).
+fn path_like(token: &str) -> bool {
+    let t = token.trim_start_matches(OPENERS);
+    let separators = t.chars().filter(|c| matches!(c, '\\' | '/')).count();
+    (t.len() > 1 && t.starts_with(['\\', '/']))
+        || t.starts_with("~/")
+        || t.starts_with("~\\")
+        || t.starts_with("./")
+        || t.starts_with(".\\")
+        || t.starts_with("../")
+        || t.starts_with("..\\")
+        || t.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("file:"))
+        || has_drive(t)
+        || has_env_path(t)
+        || (separators >= 2 && t.chars().any(char::is_alphabetic))
+}
+
+/// A token holding a long run that looks like a key, token or hash: 24+
+/// letters and digits, or 20+ base64/hex/URL-safe characters that include a
+/// digit or a capital letter.
+fn secret_like(token: &str) -> bool {
+    let mut alnum = 0;
+    let (mut run, mut digit, mut upper) = (0, false, false);
+    for (i, c) in token.chars().enumerate() {
+        alnum = if c.is_ascii_alphanumeric() {
+            alnum + 1
+        } else {
+            0
+        };
+        if alnum >= 24 {
+            return true;
+        }
+        if c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '_' | '-' | '.') {
+            run += 1;
+            digit |= c.is_ascii_digit();
+            upper |= c.is_ascii_uppercase() && run > 1 && i > 0;
+            if run >= 20 && (digit || upper) {
+                return true;
+            }
+        } else {
+            (run, digit, upper) = (0, false, false);
+        }
+    }
+    false
+}
+
+/// The host of an `http(s)://` URL without credentials, port, path and query;
+/// `None` when the token is not such a URL.
+fn url_host(token: &str) -> Option<String> {
+    let t = token.trim_start_matches(OPENERS);
+    let lower = t.get(..8).unwrap_or(t).to_ascii_lowercase();
+    let rest = if lower.starts_with("https://") {
+        &t[8..]
+    } else if lower.starts_with("http://") {
+        &t[7..]
+    } else {
+        return None;
+    };
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or("");
+    let host = if host.starts_with('[') {
+        ""
+    } else {
+        host.split(':').next().unwrap_or("")
+    };
+    let host = host.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    let valid = !host.is_empty()
+        && host.len() <= 80
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'));
+    Some(if valid {
+        host.to_owned()
+    } else {
+        "…".to_owned()
+    })
+}
+
+/// Whether a token must be hidden entirely.
+fn sensitive(token: &str) -> bool {
+    if path_like(token) || secret_like(token) {
+        return true;
+    }
+    // `name=value` / `name:value`: a credential name hides the value, and the
+    // value itself is judged without its quotes.
+    let t = token.trim_start_matches(OPENERS);
+    if let Some(i) = t.find(['=', ':']) {
+        let (name, value) = (&t[..i], t[i + 1..].trim_start_matches(OPENERS));
+        let lower = name.to_ascii_lowercase();
+        if !value.is_empty()
+            && (CREDENTIAL_WORDS.iter().any(|w| lower.contains(w)) || lower.contains("auth"))
+        {
+            return true;
+        }
+        if !value.is_empty() && (path_like(value) || secret_like(value)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Text of a warning that has no translation: paths, credentials and token-like
+/// strings become "…", URLs keep only their domain, and the result is cut to
+/// [`UNKNOWN_WARNING_CHARS`] characters (on a character boundary).
 fn sanitize_unknown(s: &str) -> String {
     let mut out = String::new();
     let mut in_path = false;
+    let mut after_credential = false;
     for token in s.split_whitespace() {
-        // A path with spaces keeps hiding the following pieces that contain a separator.
-        let hide =
-            path_like(token) || secret_like(token) || (in_path && token.contains(['\\', '/']));
-        in_path = hide && (path_like(token) || in_path);
+        let shown = if let Some(host) = url_host(token) {
+            // The domain stays visible even after a credential word.
+            after_credential = false;
+            in_path = false;
+            host
+        } else {
+            // A path with spaces keeps hiding the following pieces that contain a separator.
+            let own = path_like(token);
+            let hide = after_credential
+                || own
+                || sensitive(token)
+                || (in_path && token.contains(['\\', '/']));
+            in_path = hide && (own || in_path);
+            // A credential word hides the value after it, hidden itself or not.
+            after_credential = is_credential_word(token);
+            if hide {
+                "…".to_owned()
+            } else {
+                token.to_owned()
+            }
+        };
         if !out.is_empty() {
             out.push(' ');
         }
-        out.push_str(if hide { "…" } else { token });
+        out.push_str(&shown);
+        if out.len() > UNKNOWN_WARNING_CHARS * 4 {
+            break;
+        }
     }
     if out.chars().count() > UNKNOWN_WARNING_CHARS {
         out = out.chars().take(UNKNOWN_WARNING_CHARS - 1).collect();
@@ -525,6 +671,91 @@ mod tests {
         assert_eq!(cut.chars().count(), UNKNOWN_WARNING_CHARS);
         assert!(cut.ends_with('…'));
         assert_eq!(warning("a".repeat(200).as_str()), "…");
+    }
+    #[test]
+    fn quoted_prefixed_and_environment_paths_are_masked() {
+        assert_eq!(
+            warning("open \"C:\\Users\\Ali\\x.json\" failed"),
+            "open … failed"
+        );
+        assert_eq!(
+            warning("open (C:\\Users\\Ali\\x.json) failed"),
+            "open … failed"
+        );
+        assert_eq!(
+            warning("open [C:\\Users\\Ali\\x.json] failed"),
+            "open … failed"
+        );
+        assert_eq!(warning("open '/home/ali/x' failed"), "open … failed");
+        assert_eq!(warning("path=C:\\Users\\Ali\\x failed"), "… failed");
+        assert_eq!(warning("file=\"C:\\Users\\x\" failed"), "… failed");
+        assert_eq!(warning("see file:///C:/Users/Ali/x"), "see …");
+        assert_eq!(warning("see FILE:///etc/passwd"), "see …");
+        assert_eq!(warning("see ~/x and ~\\y"), "see … and …");
+        assert_eq!(
+            warning("see %APPDATA%\\Kotam\\a and %appdata%"),
+            "see … and …"
+        );
+        assert_eq!(warning("see $HOME/x"), "see …");
+        assert_eq!(warning("see ..\\..\\Users\\x and ./y/z"), "see … and …");
+        assert_eq!(warning("share \\\\sunucu\\paylasim\\x"), "share …");
+        assert_eq!(warning("share (\\\\sunucu\\x)"), "share …");
+        // A drive letter inside a word is not a path.
+        assert_eq!(warning("version a:b and 12:30"), "version a:b and 12:30");
+    }
+    #[test]
+    fn urls_keep_only_their_domain() {
+        assert_eq!(
+            warning("GET https://user:pw@api.example.com:8443/v1/x?key=1 failed"),
+            "GET api.example.com failed"
+        );
+        assert_eq!(warning("see (http://Host.test/a#b)"), "see Host.test");
+        assert_eq!(warning("HTTPS://UP.example/x"), "UP.example");
+        assert_eq!(warning("see http://[::1]:80/x"), "see …");
+        assert_eq!(warning("see https:///x"), "see …");
+        assert_eq!(warning("see ftp://h/a/b"), "see …");
+        // Credential words do not hide a following domain.
+        assert_eq!(warning("token https://a.example/t"), "token a.example");
+    }
+    #[test]
+    fn credentials_are_masked() {
+        assert_eq!(warning("Bearer abc123 rejected"), "Bearer … rejected");
+        assert_eq!(warning("BEARER abc123 rejected"), "BEARER … rejected");
+        assert_eq!(
+            warning("Authorization: Bearer abc rejected"),
+            "Authorization: … … rejected"
+        );
+        assert_eq!(warning("bad token xyz end"), "bad token … end");
+        assert_eq!(warning("secret: hunter2"), "secret: …");
+        assert_eq!(warning("api_key=hunter2 bad"), "… bad");
+        assert_eq!(warning("password=\"hunter 2\" bad"), "… 2\" bad");
+        assert_eq!(warning("token:abcd bad"), "… bad");
+        // 20+ characters of base64/hex-like text, also with separators.
+        assert_eq!(warning("id 3f2a9c1e5b7d4a6f8c0e bad"), "id … bad");
+        assert_eq!(
+            warning("jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIx.sig1"),
+            "jwt …"
+        );
+        assert_eq!(warning("sk-ant-api03-Ab-Cd_Ef-Gh-12 end"), "… end");
+        assert_eq!(warning("QUJDREVGR0hJSktMTU5PUFFS+/== z"), "… z");
+        assert_eq!(warning("0123456789abcdef0123 z"), "… z");
+        // Ordinary long words and hyphenated lowercase text stay readable.
+        assert_eq!(
+            warning("rate-limit-exceeded-for-plan"),
+            "rate-limit-exceeded-for-plan"
+        );
+        assert_eq!(warning("and/or n/a 2026/12/20"), "and/or n/a 2026/12/20");
+    }
+    #[test]
+    fn cutting_respects_multibyte_characters() {
+        let long = "ğüşiöç ".repeat(80);
+        let cut = warning(&long);
+        assert_eq!(cut.chars().count(), UNKNOWN_WARNING_CHARS);
+        assert!(cut.ends_with('…'));
+        let emoji = "😀".repeat(500);
+        assert!(warning(&emoji).chars().count() <= UNKNOWN_WARNING_CHARS);
+        let huge = "ö ".repeat(100_000);
+        assert_eq!(warning(&huge).chars().count(), UNKNOWN_WARNING_CHARS);
     }
     #[test]
     fn language_and_formats() {

@@ -23,6 +23,8 @@ pub struct Tray {
     size: u32,
     logo: bool,
     rgba: Vec<u8>,
+    /// The last icon rectangle the shell reported (`rect` refreshes it).
+    last_rect: std::cell::Cell<Option<RECT>>,
 }
 impl Tray {
     fn image(size: u32, rgba: &[u8], logo: bool) -> Result<HICON> {
@@ -102,7 +104,12 @@ impl Tray {
             size,
             logo,
             rgba: if logo { Vec::new() } else { rgba.to_vec() },
+            last_rect: std::cell::Cell::new(None),
         })
+    }
+    /// The rectangle from the last `rect` call, without asking the shell again.
+    pub fn cached_rect(&self) -> Option<RECT> {
+        self.last_rect.get()
     }
     pub fn rect(&self) -> Option<RECT> {
         let id = NOTIFYICONIDENTIFIER {
@@ -111,7 +118,11 @@ impl Tray {
             uID: self.data.uID,
             guidItem: self.data.guidItem,
         };
-        unsafe { Shell_NotifyIconGetRect(&id).ok() }
+        let rect = unsafe { Shell_NotifyIconGetRect(&id).ok() };
+        if rect.is_some() {
+            self.last_rect.set(rect);
+        }
+        rect
     }
     pub fn update(
         &mut self,

@@ -42,6 +42,8 @@ const SHOW_TIMER: usize = 1;
 #[derive(Clone, Copy)]
 struct Paint {
     hwnd: HWND,
+    /// Creation counter: a recycled window handle never matches an older tooltip.
+    serial: u64,
     dc: HDC,
     width: i32,
     height: i32,
@@ -51,6 +53,14 @@ thread_local! {
     // Window state lives on the UI thread, keyed by window handle; nothing is
     // stored in the window itself, so no other process can point it elsewhere.
     static PAINTS: RefCell<Vec<Paint>> = const { RefCell::new(Vec::new()) };
+    static SERIAL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn next_serial() -> u64 {
+    SERIAL.with(|s| {
+        s.set(s.get() + 1);
+        s.get()
+    })
 }
 
 fn paint_of(hwnd: HWND) -> Option<Paint> {
@@ -59,6 +69,14 @@ fn paint_of(hwnd: HWND) -> Option<Paint> {
 
 fn forget(hwnd: HWND) {
     PAINTS.with(|p| p.borrow_mut().retain(|p| p.hwnd != hwnd));
+}
+
+/// Removes only the record this tooltip created.
+fn forget_own(hwnd: HWND, serial: u64) {
+    PAINTS.with(|p| {
+        p.borrow_mut()
+            .retain(|p| !(p.hwnd == hwnd && p.serial == serial))
+    });
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -254,6 +272,7 @@ pub fn place(target: RECT, size: (i32, i32), gap: i32, work: RECT) -> POINT {
 
 pub struct Tooltip {
     hwnd: HWND,
+    serial: u64,
     _surface: Surface,
 }
 
@@ -299,13 +318,19 @@ impl Tooltip {
                 Some(GetModuleHandleW(None)?.into()),
                 None,
             )?;
+            let serial = next_serial();
             let paint = Paint {
                 hwnd,
+                serial,
                 dc: surface.dc(),
                 width: w as i32,
                 height: h as i32,
             };
-            PAINTS.with(|p| p.borrow_mut().push(paint));
+            PAINTS.with(|p| {
+                let mut paints = p.borrow_mut();
+                paints.retain(|old| old.hwnd != hwnd);
+                paints.push(paint);
+            });
             let corner = DWMWCP_ROUNDSMALL;
             let _ = DwmSetWindowAttribute(
                 hwnd,
@@ -323,6 +348,7 @@ impl Tooltip {
             );
             let tip = Self {
                 hwnd,
+                serial,
                 _surface: surface,
             };
             if SetTimer(Some(hwnd), SHOW_TIMER, DELAY_MS, None) == 0 {
@@ -341,7 +367,7 @@ impl Drop for Tooltip {
                 let _ = KillTimer(Some(self.hwnd), SHOW_TIMER);
                 let _ = DestroyWindow(self.hwnd);
             }
-            forget(self.hwnd);
+            forget_own(self.hwnd, self.serial);
         }
     }
 }

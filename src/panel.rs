@@ -25,10 +25,7 @@ use windows::{
                 TrackMouseEvent, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LBUTTON, VK_MBUTTON,
                 VK_RBUTTON, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_XBUTTON1, VK_XBUTTON2,
             },
-            Shell::{
-                ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETSTATE, ABM_GETTASKBARPOS,
-                ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage,
-            },
+            Shell::{ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP},
             WindowsAndMessaging::*,
         },
     },
@@ -257,16 +254,19 @@ fn set_poll_timer(hwnd: HWND, run: bool) -> bool {
 
 thread_local! {
     /// High-rate events wait in the channel as one marker per kind; the newest value wins.
-    static PENDING: RefCell<crate::coalesce::Slots<4>> =
+    static PENDING: RefCell<crate::coalesce::Slots<6>> =
         const { RefCell::new(crate::coalesce::Slots::new()) };
 }
-/// Slot of the events that are coalesced: pointer (move/leave), wheel, expand tick, activation.
+/// Slot of the events that are coalesced: pointer (move/leave), wheel, expand tick,
+/// activation and the two timer ticks (an extra tick in the queue changes nothing).
 fn slot(code: usize) -> Option<usize> {
     match code {
         HOVER | UNHOVER => Some(0),
         SCROLL => Some(1),
         EXPAND => Some(2),
         ACTIVATION => Some(3),
+        FADE => Some(4),
+        POLL => Some(5),
         _ => None,
     }
 }
@@ -720,34 +720,26 @@ fn same_rect(a: RECT, b: RECT) -> bool {
 /// Windows 11 taskbar thickness at 100 % scale (logical pixels).
 const TASKBAR_THICKNESS: f32 = 48.0;
 
-/// The auto-hidden taskbar of `monitor`, if there is one. Asks the shell, so it is
-/// called once when the panel opens, and only when the work area is the whole monitor.
+/// The auto-hidden taskbar of `monitor`, if there is one. Uses the shell state the
+/// background taskbar thread cached (`None` = a visible taskbar or not measured yet),
+/// so opening the panel never asks Explorer; `MonitorFromRect` is a local call.
 fn hidden_taskbar(
     monitor: windows::Win32::Graphics::Gdi::HMONITOR,
     scale: f32,
+    bar: Option<crate::taskbar::AppBar>,
 ) -> Option<HiddenBar> {
-    unsafe {
-        let mut data = APPBARDATA {
-            cbSize: size_of::<APPBARDATA>() as u32,
-            ..Default::default()
-        };
-        if SHAppBarMessage(ABM_GETSTATE, &mut data) as u32 & ABS_AUTOHIDE == 0 {
-            return None;
-        }
-        if SHAppBarMessage(ABM_GETTASKBARPOS, &mut data) == 0
-            || MonitorFromRect(&data.rc, MONITOR_DEFAULTTONEAREST) != monitor
-        {
-            return None;
-        }
-        let edge = match data.uEdge {
-            ABE_LEFT => Edge::Left,
-            ABE_TOP => Edge::Top,
-            ABE_RIGHT => Edge::Right,
-            ABE_BOTTOM => Edge::Bottom,
-            _ => return None,
-        };
-        Some((edge, (TASKBAR_THICKNESS * scale).round() as i32))
+    let bar = bar?;
+    if unsafe { MonitorFromRect(&bar.rc, MONITOR_DEFAULTTONEAREST) } != monitor {
+        return None;
     }
+    let edge = match bar.edge {
+        ABE_LEFT => Edge::Left,
+        ABE_TOP => Edge::Top,
+        ABE_RIGHT => Edge::Right,
+        ABE_BOTTOM => Edge::Bottom,
+        _ => return None,
+    };
+    Some((edge, (TASKBAR_THICKNESS * scale).round() as i32))
 }
 
 /// Top-left of the panel: against the right edge of the work area, 12 px above
@@ -864,7 +856,7 @@ pub struct Panel {
 }
 impl Panel {
     /// Opens the panel on the monitor of `anchor` (the clicked taskbar widget or tray icon).
-    pub fn open(anchor: POINT) -> Result<Self> {
+    pub fn open(anchor: POINT, bar: Option<crate::taskbar::AppBar>) -> Result<Self> {
         unsafe {
             let monitor = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
             let mut info = MONITORINFO {
@@ -878,7 +870,7 @@ impl Panel {
             let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
             let scale = dx.max(96) as f32 / 96.0;
             let hidden_bar = if same_rect(info.rcWork, info.rcMonitor) {
-                hidden_taskbar(monitor, scale)
+                hidden_taskbar(monitor, scale, bar)
             } else {
                 None
             };
@@ -1160,8 +1152,11 @@ impl Panel {
             self.footer = next.footer;
             self.cards = std::mem::take(&mut next.cards);
             let mut again = self.show_expanded_card(s);
-            // The cards moved or scrolled: the highlight follows the real pointer.
-            if let Some(card) = self.card_under_cursor()
+            // The cards moved or scrolled: the highlight follows the real pointer,
+            // but not while the settings menu covers the panel.
+            let menu_open = window_state(self.hwnd).is_some_and(|state| state.menu_open);
+            if !menu_open
+                && let Some(card) = self.card_under_cursor()
                 && card != self.hover_card
             {
                 self.hover_card = card;

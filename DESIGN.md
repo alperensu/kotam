@@ -121,8 +121,10 @@ Windows 11 tip rampası: `caption` 12/16, `body` 14/20, `body-strong` 14/20 600,
 ## Layout
 
 - **Panel:** 360 px mantıksal genişlik (sistem açılır pencereleriyle aynı), DPI ile ölçeklenir. Kenar boşluğu 12 px. Kartlar arası 4 px (Ayarlar uygulamasındaki kart listeleri gibi). Kart iç boşluğu yatay 16 px, dikey 12 px. **Kısa ve sade (v3):** Hızlı Ayarlar gibi bir bakışta okunur; tipik 3–5 abonelikte kaydırmasız sığar (yaklaşık 420–520 px). Ayrıntı (gidişat çizgisi, ek kullanım, veri yaşı notları) varsayılan olarak gizli; karta tıklayınca o kart genişler (tek kart açık), 200 ms Fluent eğrisi.
-- **Alt şerit:** 48 px yükseklik, `footer` rengi, üst kenarında 1 px kart kenarı rengi. Solda `caption` ikincil "Güncellendi 01:34", sağda 32x32 simge düğmeleri: Yenile, Ayarlar (sağ tık menüsünü açar). Düğme üzerine gelince `subtle-hover`, köşe 4 px; ipuçları aşağıdaki İpucu (v3) bileşeni. Klavye odak halkası: 2 px `text-primary`, 4 px köşe, öğenin 2 px dışında.
+- **Alt şerit:** 48 px yükseklik, `footer` rengi, üst kenarında 1 px kart kenarı rengi. Solda `caption` ikincil "Güncellendi 01:34", sağda 32x32 simge düğmeleri: Yenile, Ayarlar (sağ tık menüsünü açar). Düğme üzerine gelince `subtle-hover`, köşe 4 px; ipuçları aşağıdaki İpucu (v3) bileşeni.
 - **Konum (v3):** sistem açılır pencereleri gibi ekranın sağ kenarına yaslı: sağ kenar ekranın sağ kenarından 12 px içeride, alt kenar görev çubuğunun 12 px üstünde (görev çubuğu başka kenardaysa ona göre). Göstergenin üstüne ortalanmaz. Yükseklik çalışma alanının %70'ini aşarsa içerik kayar; kaydırma göstergesi Fluent ince çubuk (2 px, üzerine gelince 6 px), `text-tertiary`.
+- **Ekran seçimi:** panel, onu açan öğenin (gösterge veya tepsi simgesi) bulunduğu ekranın çalışma alanında açılır; klavyeyle açılışta da aynı. Otomatik gizlenen görev çubuğunda çubuğun kenarı boş bırakılır.
+- **Klavye:** panel açılınca odak paneldedir. Tab / Shift+Tab ve yukarı/aşağı oklar kartlar arasında, Home/End ilk/son karta gider; Enter veya Boşluk odaktaki kartı genişletir/daraltır; Esc paneli kapatır. Odak halkası: 2 px `text-primary`, 4 px köşe, öğenin 2 px dışında.
 - **Aralık ölçeği:** 4, 8, 12, 16, 24.
 
 ## Elevation

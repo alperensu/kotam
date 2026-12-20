@@ -31,7 +31,7 @@ use tray_icon::menu::{
     CheckMenuItem, ContextMenu, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu,
 };
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, POINT, WPARAM},
+    Foundation::{HWND, LPARAM, POINT, RECT, WPARAM},
     UI::{
         HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
         WindowsAndMessaging::*,
@@ -282,6 +282,15 @@ fn timer_id_matches(is_thread_message: bool, wparam: usize, id: usize) -> bool {
 }
 fn timer_is(msg: &MSG, id: usize) -> bool {
     timer_id_matches(msg.hwnd.is_invalid(), msg.wParam.0, id)
+}
+fn rect_center(r: RECT) -> POINT {
+    POINT {
+        x: r.left + (r.right - r.left) / 2,
+        y: r.top + (r.bottom - r.top) / 2,
+    }
+}
+fn contains(r: &RECT, p: POINT) -> bool {
+    p.x >= r.left && p.x <= r.right && p.y >= r.top && p.y <= r.bottom
 }
 fn cursor() -> POINT {
     let mut p = POINT::default();
@@ -583,6 +592,7 @@ impl App {
     fn apply_shell_change(&mut self, event: usize) {
         match event {
             widget::RESTART => {
+                taskbar::nudge();
                 self.shell.clear_edge();
                 self.widget = None;
                 self.icons.clear();
@@ -591,6 +601,7 @@ impl App {
             }
             widget::CHANGED => self.sync_icons(),
             widget::THEME if theme::refresh() => {
+                taskbar::nudge();
                 theme::menu_theme();
                 if let Some(p) = &mut self.panel {
                     p.update_theme();
@@ -631,12 +642,15 @@ impl App {
             widget::LEFT => {
                 if let Some(w) = &mut self.widget {
                     let _ = w.hover(&mut self.fonts, None);
-                    if w.bounds().is_some() {
-                        self.toggle(false);
+                    if let Some(bounds) = w.bounds() {
+                        self.toggle(false, Some(rect_center(bounds)));
                     }
                 }
             }
-            widget::TRAY_LEFT => self.toggle(false),
+            widget::TRAY_LEFT => {
+                let anchor = self.tray_anchor();
+                self.toggle(false, Some(anchor));
+            }
             widget::RIGHT | widget::TRAY_RIGHT => {
                 if let Some(w) = &mut self.widget {
                     let _ = w.hover(&mut self.fonts, None);
@@ -1177,7 +1191,22 @@ impl App {
             self.notice_timer = 0;
         }
     }
-    fn toggle(&mut self, force: bool) {
+    /// Where a tray click happened: the pointer when it is on a tray icon, otherwise
+    /// (keyboard activation) the icon's last known rectangle. Never asks the shell.
+    fn tray_anchor(&self) -> POINT {
+        let pt = cursor();
+        let rects: Vec<RECT> = self
+            .icons
+            .values()
+            .filter_map(native_tray::Tray::cached_rect)
+            .collect();
+        if rects.iter().any(|r| contains(r, pt)) {
+            return pt;
+        }
+        rects.first().map_or(pt, |r| rect_center(*r))
+    }
+    /// Opens or closes the panel; `anchor` picks the monitor (the pointer when `None`).
+    fn toggle(&mut self, force: bool, anchor: Option<POINT>) {
         if let Some(p) = &mut self.panel {
             if force && p.closing() {
                 self.panel = None;
@@ -1209,7 +1238,7 @@ impl App {
         if let Some(w) = &mut self.widget {
             let _ = w.hover(&mut self.fonts, None);
         }
-        match Panel::open(cursor()) {
+        match Panel::open(anchor.unwrap_or_else(cursor), self.shell.hidden()) {
             Ok(mut p) => {
                 if p.redraw(&mut self.fonts, &self.snapshot, &self.history, self.busy)
                     .is_ok()
@@ -1348,7 +1377,7 @@ impl App {
             return false;
         }
         if id == *self.menus.open.id() {
-            self.toggle(true);
+            self.toggle(true, None);
             return true;
         }
         if id == *self.menus.refresh.id() {
@@ -1681,13 +1710,21 @@ fn debug_args(args: &[std::ffi::OsString]) -> Result<DebugArgs> {
         expand: None,
     };
     let mut rest = args[2..].iter();
+    let mut seen: Vec<String> = Vec::new();
     while let Some(raw) = rest.next() {
         // A non-UTF-8 argument is an error, never a silent end of the options.
         let flag = text(raw).ok_or_else(|| anyhow::anyhow!("{DEBUG_USAGE}"))?;
+        // A repeated flag is an error, never a silent overwrite.
+        anyhow::ensure!(!seen.contains(&flag), "{DEBUG_USAGE}");
+        seen.push(flag.clone());
         let mut value = || rest.next().and_then(text);
         match flag.as_str() {
             "--acik" => parsed.light = true,
-            "--ornek" => parsed.example = value().unwrap_or_default(),
+            "--ornek" => {
+                parsed.example = value()
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("{DEBUG_USAGE}"))?;
+            }
             "--dil" => {
                 parsed.lang = value()
                     .filter(|l| l == "tr" || l == "en")
@@ -1874,6 +1911,32 @@ mod tests {
             ]))
             .is_ok()
         );
+        // A repeated flag fails: the first (even invalid) value is never overwritten.
+        assert!(
+            debug_args(&args(&[
+                "--panel-png",
+                "p.png",
+                "--ornek",
+                "a.json",
+                "--ornek",
+                "b.json"
+            ]))
+            .is_err()
+        );
+        assert!(
+            debug_args(&args(&[
+                "--panel-png",
+                "p.png",
+                "--ornek",
+                "o.json",
+                "--dil",
+                "tr",
+                "--dil",
+                "en"
+            ]))
+            .is_err()
+        );
+        assert!(debug_args(&args(&["--panel-png", "p.png", "--acik", "--acik"])).is_err());
         // A non-UTF-8 argument fails instead of ending option parsing silently.
         use std::os::windows::ffi::OsStringExt;
         let bad = std::ffi::OsString::from_wide(&[0xD800]);
@@ -1882,8 +1945,12 @@ mod tests {
         with_bad.push("--bilinmeyen".into());
         assert!(debug_args(&with_bad).is_err());
         let mut bad_value = args(&["--panel-png", "p.png", "--ornek"]);
-        bad_value.push(bad);
+        bad_value.push(bad.clone());
         assert!(debug_args(&bad_value).is_err());
+        let mut bad_then_good = args(&["--panel-png", "p.png", "--ornek"]);
+        bad_then_good.push(bad);
+        bad_then_good.extend(args(&["--ornek", "good.json"]));
+        assert!(debug_args(&bad_then_good).is_err());
         assert!(
             debug_args(&args(&[
                 "--panel-png",

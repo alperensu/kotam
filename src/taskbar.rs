@@ -1,5 +1,9 @@
 use crate::{Event, Events};
-use std::{thread, time::Duration};
+use std::{
+    sync::{OnceLock, mpsc},
+    thread,
+    time::Duration,
+};
 use windows::{
     Win32::{
         Foundation::{HWND, RECT},
@@ -7,15 +11,28 @@ use windows::{
             CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
             CoUninitialize,
         },
-        UI::{Accessibility::*, WindowsAndMessaging::*},
+        UI::{
+            Accessibility::*,
+            Shell::{ABM_GETSTATE, ABM_GETTASKBARPOS, ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage},
+            WindowsAndMessaging::*,
+        },
     },
     core::{Interface, w},
 };
+
+/// An auto-hidden taskbar as the shell reported it: its edge (`ABE_*`) and
+/// bounds. Measured on the background thread only; the panel reads the cache.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct AppBar {
+    pub edge: u32,
+    pub rc: RECT,
+}
 
 #[derive(Default)]
 pub struct State {
     pub light: bool,
     edge: Option<(isize, RECT, i32)>,
+    hidden: Option<AppBar>,
 }
 
 pub struct Update {
@@ -23,13 +40,20 @@ pub struct Update {
     bar: RECT,
     right: Option<i32>,
     light: bool,
+    hidden: Option<AppBar>,
 }
 
 impl State {
     pub fn clear_edge(&mut self) {
         self.edge = None;
     }
+    /// The cached auto-hidden taskbar; `None` means a visible taskbar (or not measured yet).
+    pub fn hidden(&self) -> Option<AppBar> {
+        self.hidden
+    }
     pub fn update(&mut self, u: Update) -> bool {
+        // The panel reads this cache when it opens; it needs no widget update.
+        self.hidden = u.hidden;
         let previous = (self.light, self.edge);
         self.light = u.light;
         if let Some(right) = u.right {
@@ -128,8 +152,40 @@ fn button_right(
     }
 }
 
+static NUDGE: OnceLock<mpsc::Sender<()>> = OnceLock::new();
+
+/// Asks the measuring thread for an immediate pass (theme change, shell restart).
+pub fn nudge() {
+    if let Some(tx) = NUDGE.get() {
+        let _ = tx.send(());
+    }
+}
+
+/// The auto-hidden taskbar, asked from the shell. Blocking cross-process calls:
+/// only the background thread may call this.
+fn auto_hidden_bar() -> Option<AppBar> {
+    unsafe {
+        let mut data = APPBARDATA {
+            cbSize: size_of::<APPBARDATA>() as u32,
+            ..Default::default()
+        };
+        if SHAppBarMessage(ABM_GETSTATE, &mut data) as u32 & ABS_AUTOHIDE == 0 {
+            return None;
+        }
+        if SHAppBarMessage(ABM_GETTASKBARPOS, &mut data) == 0 {
+            return None;
+        }
+        Some(AppBar {
+            edge: data.uEdge,
+            rc: data.rc,
+        })
+    }
+}
+
 pub fn start(events: Events) {
     let mut previous = crate::theme::current();
+    let (wake, woken) = mpsc::channel::<()>();
+    let _ = NUDGE.set(wake);
     thread::spawn(move || unsafe {
         let initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
         let automation = initialized.then(|| automation().ok()).flatten();
@@ -155,15 +211,18 @@ pub fn start(events: Events) {
             } else {
                 None
             };
+            let hidden = auto_hidden_bar();
             if !events.send(Event::Taskbar(Update {
                 parent: parent.0 as isize,
                 bar,
                 right,
                 light,
+                hidden,
             })) {
                 break;
             }
-            thread::sleep(Duration::from_secs(3));
+            let _ = woken.recv_timeout(Duration::from_secs(3));
+            while woken.try_recv().is_ok() {}
         }
         drop(automation);
         if initialized {
@@ -184,6 +243,36 @@ mod tests {
     }
 
     #[test]
+    fn hidden_taskbar_is_cached_and_does_not_count_as_a_widget_change() {
+        let mut state = State::default();
+        assert!(state.hidden().is_none());
+        let bar = RECT {
+            left: 0,
+            top: 1080,
+            right: 1920,
+            bottom: 1128,
+        };
+        let hidden = Some(AppBar { edge: 3, rc: bar });
+        assert!(!state.update(Update {
+            parent: 0,
+            bar: RECT::default(),
+            right: None,
+            light: false,
+            hidden
+        }));
+        assert_eq!(state.hidden(), hidden);
+        // A later measurement without an auto-hidden bar clears it.
+        state.update(Update {
+            parent: 0,
+            bar: RECT::default(),
+            right: None,
+            light: false,
+            hidden: None,
+        });
+        assert!(state.hidden().is_none());
+    }
+
+    #[test]
     fn failed_measurement_retains_only_matching_taskbar_edge() {
         let mut state = State::default();
         let bar = RECT {
@@ -196,20 +285,23 @@ mod tests {
             parent: 1,
             bar,
             right: Some(420),
-            light: false
+            light: false,
+            hidden: None
         }));
         assert!(!state.update(Update {
             parent: 1,
             bar,
             right: None,
-            light: false
+            light: false,
+            hidden: None
         }));
         assert_eq!(state.edge, Some((1, bar, 420)));
         assert!(state.update(Update {
             parent: 2,
             bar,
             right: None,
-            light: false
+            light: false,
+            hidden: None
         }));
         assert!(state.edge.is_none());
     }
