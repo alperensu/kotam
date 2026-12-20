@@ -693,6 +693,19 @@ mod tests {
         fs::remove_dir_all(store.dir).unwrap();
     }
     #[test]
+    fn config_custom_name_is_display_safe() {
+        let store = temp_store("custom-name-safe");
+        fs::write(
+            store.settings(),
+            "[[ozel]]\nad = \"\\u202EA\\u200B\\tb\"\n[[ozel]]\nad = \"\\u200B\\u3164\"\n",
+        )
+        .unwrap();
+        let config = store.load_config_with(|_| unreachable!()).unwrap();
+        assert_eq!(config.ozel[0].ad, "A b");
+        assert!(config.warnings.contains(&"empty_custom"));
+        fs::remove_dir_all(store.dir).unwrap();
+    }
+    #[test]
     fn atomic_leaves_existing_temp_file_untouched() {
         let store = temp_store("atomic-unique");
         let old = store.settings().with_extension("tmp");

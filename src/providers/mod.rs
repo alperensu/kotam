@@ -131,7 +131,7 @@ fn secret_names(names: impl Iterator<Item = OsString>) -> Vec<OsString> {
     names.filter(|name| is_secret_env(name)).collect()
 }
 pub fn bounded_name(name: &str) -> String {
-    name.chars().take(80).collect()
+    crate::i18n::display_safe(name, 80)
 }
 
 pub trait Provider: Send {
@@ -242,13 +242,13 @@ pub fn limit_custom_pools(pools: &mut Vec<Pool>) {
 pub fn custom_keys(config: &Config) -> Vec<(&crate::storage::CustomConfig, String)> {
     let mut used = std::collections::HashSet::new();
     let mut result = Vec::new();
-    for c in config
+    for (c, bounded) in config
         .ozel
         .iter()
-        .filter(|c| !c.ad.trim().is_empty())
+        .map(|c| (c, bounded_name(&c.ad)))
+        .filter(|(_, name)| !name.is_empty())
         .take(CUSTOM_LIMIT)
     {
-        let bounded = bounded_name(c.ad.trim());
         let name = bounded.as_str();
         let reserved = crate::model::KNOWN.contains(&name)
             || name == "kotam"

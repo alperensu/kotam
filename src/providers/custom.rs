@@ -73,10 +73,10 @@ fn parse(key: &str, text: &str, now: Time) -> Result<Vec<Pool>, Error> {
         let mut map = serde_json::Map::new();
         for (k, v) in object
             .iter()
-            .filter(|(k, v)| !k.starts_with('_') && v["windows"].is_array())
+            .filter(|(_, v)| v["windows"].is_array())
             .filter_map(|(k, v)| {
                 let k = crate::i18n::display_safe(k, KEY_LIMIT);
-                (!k.is_empty()).then_some((k, v))
+                (!k.is_empty() && !k.starts_with('_')).then_some((k, v))
             })
             .take(CUSTOM_LIMIT)
         {
@@ -236,6 +236,75 @@ mod tests {
         let pools = parse("Demo", &keyed.to_string(), now).unwrap();
         assert_eq!(pools.len(), 1);
         assert_eq!(pools[0].key, "ozel:Demo:havuz:ab c");
+    }
+    #[test]
+    fn underscore_prefix_is_checked_after_the_filter() {
+        let now = chrono::Utc::now();
+        let keyed = serde_json::json!({
+            "\u{200B}_meta": {"windows": []},
+            " _x": {"windows": []},
+            "\u{034F}\u{180B}_y": {"windows": []},
+            "_plain": {"windows": []},
+            "ok": {"windows": []},
+        });
+        let pools = parse("Demo", &keyed.to_string(), now).unwrap();
+        assert_eq!(pools.len(), 1);
+        assert_eq!(pools[0].key, "ozel:Demo:havuz:ok");
+    }
+    #[test]
+    fn names_that_collapse_to_one_get_distinct_pool_keys() {
+        let now = chrono::Utc::now();
+        let keyed = serde_json::json!({
+            "a": {"windows": []},
+            "a\u{200B}": {"windows": []},
+            "\u{034F}a": {"windows": []},
+        });
+        let pools = parse("Demo", &keyed.to_string(), now).unwrap();
+        let mut keys: Vec<_> = pools.iter().map(|p| p.key.clone()).collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "ozel:Demo:havuz:a",
+                "ozel:Demo:havuz:a:2",
+                "ozel:Demo:havuz:a:3"
+            ]
+        );
+    }
+    #[test]
+    fn config_names_are_filtered_before_reserved_and_duplicate_checks() {
+        let c = Config {
+            ozel: [
+                "\u{200B}claude",
+                "\u{200B}kotam",
+                "\u{200B}ozel:x",
+                "\u{200B}_x",
+                "\u{200B}\u{3164}",
+                "Demo\u{202E}",
+                "\u{200B}Demo",
+                "a\tb",
+            ]
+            .iter()
+            .map(|name| CustomConfig {
+                ad: (*name).into(),
+                ..Default::default()
+            })
+            .collect(),
+            ..Default::default()
+        };
+        let keys: Vec<_> = custom_keys(&c).into_iter().map(|(_, key)| key).collect();
+        assert_eq!(
+            keys,
+            [
+                "ozel:claude",
+                "ozel:kotam",
+                "ozel:ozel%3Ax",
+                "ozel:_x",
+                "Demo",
+                "ozel:Demo",
+                "a b"
+            ]
+        );
     }
     #[test]
     fn both_schemas_and_invalid() {

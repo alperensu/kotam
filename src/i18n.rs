@@ -438,8 +438,8 @@ fn clip_bytes(s: &str, max: usize) -> &str {
 /// selectors and Hangul fillers are included: they render as nothing.
 fn is_invisible_format(c: char) -> bool {
     matches!(c as u32,
-        0x00AD | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F | 0x0890..=0x0891 | 0x08E2
-        | 0x180E | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F | 0xFEFF
+        0x00AD | 0x034F | 0x180B..=0x180F | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F | 0x0890..=0x0891 | 0x08E2
+        | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F | 0xFEFF
         | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD | 0x13430..=0x1343F | 0x1BCA0..=0x1BCA3
         | 0x1D173..=0x1D17A | 0xE0000..=0xE007F | 0xFE00..=0xFE0F | 0xE0100..=0xE01EF
         | 0x115F | 0x1160 | 0x3164 | 0xFFA0)
@@ -457,10 +457,9 @@ fn unknown_warning(key: &str, s: &str) -> String {
             )
             .into();
     }
-    let clean = display_safe(
-        clip_bytes(s, UNKNOWN_WARNING_BYTES),
-        UNKNOWN_WARNING_CHARS + 1,
-    );
+    // Filter with a wide limit and cut here, so a trailing space at the cut
+    // point can never hide that the text was shortened.
+    let clean = display_safe(clip_bytes(s, UNKNOWN_WARNING_BYTES), UNKNOWN_WARNING_BYTES);
     if clean.chars().count() > UNKNOWN_WARNING_CHARS {
         let mut out: String = clean.chars().take(UNKNOWN_WARNING_CHARS - 1).collect();
         out.push('…');
@@ -584,6 +583,17 @@ mod tests {
         assert!(warning("my", &edge).chars().count() <= UNKNOWN_WARNING_CHARS);
     }
     #[test]
+    fn unknown_warning_marks_cut_at_the_limit() {
+        let spaced = warning("my", &format!("{} tail", "x".repeat(UNKNOWN_WARNING_CHARS)));
+        assert!(spaced.ends_with('…'), "{spaced}");
+        assert_eq!(spaced.chars().count(), UNKNOWN_WARNING_CHARS);
+        let exact = warning("my", &"x".repeat(UNKNOWN_WARNING_CHARS));
+        assert!(!exact.ends_with('…'));
+        assert_eq!(exact.chars().count(), UNKNOWN_WARNING_CHARS);
+        let trailing = warning("my", &format!("{}   ", "x".repeat(UNKNOWN_WARNING_CHARS)));
+        assert!(!trailing.ends_with('…'));
+    }
+    #[test]
     fn http_and_scan_limit_warnings_are_translated() {
         for text in ["HTTP 500", "HTTP 503", "HTTP 404", "http 401"] {
             let shown = warning("codex", text);
@@ -664,6 +674,12 @@ mod tests {
             '\u{1160}',
             '\u{3164}',
             '\u{FFA0}',
+            '\u{034F}',
+            '\u{180B}',
+            '\u{180C}',
+            '\u{180D}',
+            '\u{180E}',
+            '\u{180F}',
         ];
         for c in removed {
             assert_eq!(display_safe(&format!("a{c}b"), 50), "ab", "{:X}", c as u32);
