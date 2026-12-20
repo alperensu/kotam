@@ -72,7 +72,7 @@ enum Relation {
     Nobody,
     /// Another window of Kotam's own UI thread (menu, tooltip, widget).
     OwnThread,
-    /// A window of the Explorer taskbar thread (`Shell_TrayWnd`).
+    /// A window of the Explorer process that owns `Shell_TrayWnd` (any thread).
     Explorer,
     /// A window of any other thread or process: the user switched away.
     Foreign,
@@ -83,7 +83,8 @@ fn relation_from(
     is_panel: bool,
     thread: u32,
     own_thread: u32,
-    tray_thread: u32,
+    pid: u32,
+    tray_pid: u32,
 ) -> Relation {
     if is_null {
         Relation::Nobody
@@ -91,7 +92,7 @@ fn relation_from(
         Relation::Panel
     } else if thread == own_thread {
         Relation::OwnThread
-    } else if tray_thread != 0 && thread == tray_thread {
+    } else if tray_pid != 0 && pid == tray_pid {
         Relation::Explorer
     } else {
         Relation::Foreign
@@ -100,19 +101,23 @@ fn relation_from(
 
 fn relation_of(window: HWND, panel: HWND) -> Relation {
     unsafe {
-        let tray_thread = FindWindowW(w!("Shell_TrayWnd"), None)
-            .map_or(0, |tray| GetWindowThreadProcessId(tray, None));
+        let mut tray_pid = 0u32;
+        if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) {
+            GetWindowThreadProcessId(tray, Some(&mut tray_pid));
+        }
+        let mut pid = 0u32;
         let thread = if window.is_invalid() {
             0
         } else {
-            GetWindowThreadProcessId(window, None)
+            GetWindowThreadProcessId(window, Some(&mut pid))
         };
         relation_from(
             window.is_invalid(),
             window == panel,
             thread,
             GetCurrentThreadId(),
-            tray_thread,
+            pid,
+            tray_pid,
         )
     }
 }
@@ -177,10 +182,17 @@ enum PollStep {
 /// Foreground/close decisions come first; `GetAsyncKeyState` is only read for
 /// `Retry`/`Wait`. `at_baseline` is true while the foreground window is still the
 /// one that was in front when the panel opened.
-fn poll_step(elapsed: Duration, foreground: Relation, at_baseline: bool) -> PollStep {
+fn poll_step(
+    elapsed: Duration,
+    foreground: Relation,
+    at_baseline: bool,
+    seen_foreground: bool,
+) -> PollStep {
     match foreground {
         Relation::Panel => PollStep::Stop,
         Relation::Foreign if !at_baseline => PollStep::Close,
+        // NULL foreground after the panel was foreground once: a transition, wait.
+        Relation::Nobody if seen_foreground => PollStep::Wait,
         _ if elapsed < OPEN_GRACE => PollStep::Retry,
         _ => PollStep::Wait,
     }
@@ -822,6 +834,7 @@ impl Panel {
                 elapsed,
                 relation_of(fg, panel.hwnd),
                 baseline_exempt(fg.0 as isize == panel.baseline_foreground, seen),
+                seen,
             )
         };
         let mut verdict = step(self);
@@ -995,13 +1008,16 @@ mod tests {
     #[test]
     fn relations() {
         use Relation::*;
-        assert_eq!(relation_from(true, false, 0, 1, 2), Nobody);
-        assert_eq!(relation_from(false, true, 1, 1, 2), Panel);
-        assert_eq!(relation_from(false, false, 1, 1, 2), OwnThread);
-        assert_eq!(relation_from(false, false, 2, 1, 2), Explorer);
-        assert_eq!(relation_from(false, false, 3, 1, 2), Foreign);
-        // Unknown tray thread never makes a window Explorer's.
-        assert_eq!(relation_from(false, false, 0, 1, 0), Foreign);
+        // args: is_null, is_panel, thread, own_thread, pid, tray_pid
+        assert_eq!(relation_from(true, false, 0, 1, 0, 20), Nobody);
+        assert_eq!(relation_from(false, true, 1, 1, 10, 20), Panel);
+        assert_eq!(relation_from(false, false, 1, 1, 10, 20), OwnThread);
+        // Different thread, same process as Shell_TrayWnd: Explorer.
+        assert_eq!(relation_from(false, false, 5, 1, 20, 20), Explorer);
+        // Foreign process.
+        assert_eq!(relation_from(false, false, 3, 1, 30, 20), Foreign);
+        // Unknown tray process never makes a window Explorer's.
+        assert_eq!(relation_from(false, false, 3, 1, 0, 0), Foreign);
     }
 
     #[test]
@@ -1042,26 +1058,30 @@ mod tests {
         assert!(!baseline_exempt(false, false));
         // Back on the opening window after the panel was foreground: close.
         let exempt = baseline_exempt(true, true);
-        assert_eq!(poll_step(MS(900), Foreign, exempt), PollStep::Close);
+        assert_eq!(poll_step(MS(900), Foreign, exempt, false), PollStep::Close);
         // Before it ever was foreground the exemption holds.
         let exempt = baseline_exempt(true, false);
-        assert_eq!(poll_step(MS(900), Foreign, exempt), PollStep::Wait);
+        assert_eq!(poll_step(MS(900), Foreign, exempt, false), PollStep::Wait);
     }
 
     #[test]
     fn poll_decides_foreground_before_reading_mouse() {
         use Relation::*;
-        assert_eq!(poll_step(MS(10), Panel, false), PollStep::Stop);
-        assert_eq!(poll_step(MS(900), Panel, true), PollStep::Stop);
+        assert_eq!(poll_step(MS(10), Panel, false, false), PollStep::Stop);
+        assert_eq!(poll_step(MS(900), Panel, true, false), PollStep::Stop);
         // A foreign window that is not the opening baseline closes at any time.
-        assert_eq!(poll_step(MS(10), Foreign, false), PollStep::Close);
-        assert_eq!(poll_step(MS(900), Foreign, false), PollStep::Close);
+        assert_eq!(poll_step(MS(10), Foreign, false, false), PollStep::Close);
+        assert_eq!(poll_step(MS(900), Foreign, false, false), PollStep::Close);
         // Explorer / baseline / own windows: retry in grace, then wait.
-        assert_eq!(poll_step(MS(299), Explorer, false), PollStep::Retry);
-        assert_eq!(poll_step(MS(300), Explorer, false), PollStep::Wait);
-        assert_eq!(poll_step(MS(299), Foreign, true), PollStep::Retry);
-        assert_eq!(poll_step(MS(300), Foreign, true), PollStep::Wait);
-        assert_eq!(poll_step(MS(10), OwnThread, false), PollStep::Retry);
+        assert_eq!(poll_step(MS(299), Explorer, false, false), PollStep::Retry);
+        assert_eq!(poll_step(MS(300), Explorer, false, false), PollStep::Wait);
+        assert_eq!(poll_step(MS(299), Foreign, true, false), PollStep::Retry);
+        assert_eq!(poll_step(MS(300), Foreign, true, false), PollStep::Wait);
+        assert_eq!(poll_step(MS(10), OwnThread, false, false), PollStep::Retry);
+        // NULL foreground: retry activate only if the panel never was foreground.
+        assert_eq!(poll_step(MS(10), Nobody, false, false), PollStep::Retry);
+        assert_eq!(poll_step(MS(10), Nobody, false, true), PollStep::Wait);
+        assert_eq!(poll_step(MS(900), Nobody, false, false), PollStep::Wait);
         for step in [PollStep::Stop, PollStep::Close] {
             assert!(!poll_reads_mouse(step));
         }
