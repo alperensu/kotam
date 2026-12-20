@@ -202,6 +202,11 @@ pub fn keys(c: &Config, snapshot: &Snapshot) -> Vec<String> {
     }
 }
 fn credit_label(n: f64) -> String {
+    let n = if n.is_finite() {
+        n.clamp(0.0, 1e9)
+    } else {
+        0.0
+    };
     if n < 1000.0 {
         return format!("{:.0}", n.floor());
     }
@@ -249,7 +254,7 @@ impl Value {
             Self::Percent(v) => i18n::tooltip_percent(*v),
             Self::Unlimited => i18n::tooltip_percent(100.0),
             Self::Credits(n) => credit_label(*n),
-            Self::Unknown => "?".into(),
+            Self::Unknown => "\u{2013}".into(),
         }
     }
 }
@@ -273,6 +278,42 @@ fn easing(t: f32) -> f32 {
         }
     }
     bezier((lo + hi) / 2.0, 1.0, 1.0)
+}
+/// Ring diameter and stroke width in logical pixels (DESIGN: 16 px ring, 1.5 px stroke).
+const RING: f32 = 16.0;
+const STROKE: f32 = 1.5;
+/// Name a custom provider's pool key stands for: `ozel:<name>[:...]` with the name's
+/// `%3A` / `%25` escapes undone; any other key is shown as it is.
+fn display_name(key: &str) -> String {
+    let Some(rest) = key.strip_prefix("ozel:") else {
+        return crate::model::pool_name(key).to_owned();
+    };
+    let mut parts = rest.splitn(2, ':');
+    let decoded = parts
+        .next()
+        .unwrap_or_default()
+        .replace("%3A", ":")
+        .replace("%25", "%");
+    // A pool of a provider whose own key is `ozel:...` (reserved or duplicate name):
+    // the decoded part is that provider key, not a name.
+    if parts.next().is_some_and(|r| r.starts_with("havuz:")) && decoded.starts_with("ozel:") {
+        return display_name(&decoded);
+    }
+    decoded
+}
+/// Letter in the middle of a provider's ring.
+fn initial_letter(key: &str) -> char {
+    match key {
+        "claude" => 'C',
+        "codex" => 'X',
+        "antigravity" | "gemini" => 'G',
+        "copilot" => 'P',
+        "meshy" => 'M',
+        _ => display_name(key)
+            .chars()
+            .find(|c| c.is_alphanumeric())
+            .map_or('?', |c| c.to_uppercase().next().unwrap_or(c)),
+    }
 }
 fn angle(ratio: f32) -> f32 {
     ratio.clamp(0.0, 1.0) * std::f32::consts::TAU
@@ -337,6 +378,9 @@ fn placement(
     scale: f32,
 ) -> Option<Placement> {
     let px = |n: f32| (n * scale).round() as i32;
+    if full <= 0 || compact <= 0 {
+        return None;
+    }
     let height = bar.bottom - bar.top;
     if height <= 0 || bar.right - bar.left < height {
         return None;
@@ -361,9 +405,9 @@ fn placement(
     }
     let right = edge - if edge == tray.left { px(2.0) } else { px(8.0) };
     let limit = limit.max(bar.left);
-    let (width, compact) = if right - full >= limit {
+    let (width, compact) = if right.saturating_sub(full) >= limit {
         (full, false)
-    } else if right - compact >= limit {
+    } else if right.saturating_sub(compact) >= limit {
         (compact, true)
     } else {
         return None;
@@ -383,9 +427,9 @@ fn layout(fonts: &mut Fonts, items: &[Item], compact: bool, scale: f32) -> (u32,
     let mut spans = Vec::new();
     for i in items {
         let width = (if compact {
-            18.0 * scale
+            RING * scale
         } else {
-            24.0 * scale + fonts.width(&i.value.text(), 12.0 * scale, 400.0)
+            (RING + 6.0) * scale + fonts.width(&i.value.text(), 12.0 * scale, 400.0)
         })
         .ceil();
         spans.push((x, width));
@@ -402,10 +446,10 @@ fn arc(
     rgb: Rgba,
     alpha: u8,
 ) {
-    if sweep <= 0.0 {
+    if !sweep.is_finite() || sweep <= 0.0 {
         return;
     }
-    let radius = 7.75 * scale;
+    let radius = (RING - STROKE) / 2.0 * scale;
     let mut p = PathBuilder::new();
     let segments = (sweep / 0.06).ceil() as usize;
     for n in 0..=segments {
@@ -422,7 +466,7 @@ fn arc(
             &path,
             &render::paint(rgb, alpha),
             &Stroke {
-                width: 2.5 * scale,
+                width: STROKE * scale,
                 line_cap: LineCap::Round,
                 ..Default::default()
             },
@@ -466,30 +510,33 @@ fn image(
                 None,
             );
         }
-        let center = (x + 9.0 * scale, cy);
-        arc(&mut pm, center, scale, 0.0, angle(1.0), color, 56);
+        let center = (x + RING / 2.0 * scale, cy);
+        arc(&mut pm, center, scale, 0.0, angle(1.0), color, 77);
         if let Some(target) = i.value.ratio() {
+            // The ring is single-coloured: unlimited keeps the text colour.
             let color = if i.value == Value::Unlimited {
-                theme.success
+                color
             } else {
-                theme.status(Some(target as f64 * 100.0))
+                theme.status_on(Some(f64::from(target) * 100.0), color)
             };
             arc(&mut pm, center, scale, 0.0, angle(i.ratio(now)), color, 255);
         }
-        if let Some(path) = PathBuilder::from_circle(center.0, center.1, 3.0 * scale) {
-            pm.fill_path(
-                &path,
-                &render::paint(render::provider(&i.key, theme), 255),
-                FillRule::Winding,
-                Transform::identity(),
-                None,
-            );
-        }
+        let letter = initial_letter(&i.key).to_string();
+        let px = 8.0 * scale;
+        let letter_w = fonts.width(&letter, px, 500.0);
+        fonts.draw(
+            &mut pm,
+            &letter,
+            (center.0 - letter_w / 2.0, center.1 - px / 2.0),
+            px,
+            500.0,
+            color,
+        );
         if !compact {
             fonts.draw(
                 &mut pm,
                 &i.value.text(),
-                (x + 24.0 * scale, cy - 6.0 * scale),
+                (x + (RING + 6.0) * scale, cy - 6.0 * scale),
                 12.0 * scale,
                 400.0,
                 color,
@@ -671,8 +718,8 @@ impl Widget {
                 tray,
                 &foreign,
                 shell.limit(self.parent, bar, scale),
-                layout(fonts, &self.items, false, scale).0 as i32,
-                layout(fonts, &self.items, true, scale).0 as i32,
+                i32::try_from(layout(fonts, &self.items, false, scale).0).unwrap_or(i32::MAX),
+                i32::try_from(layout(fonts, &self.items, true, scale).0).unwrap_or(i32::MAX),
                 scale,
             )
         };
@@ -842,6 +889,27 @@ pub fn png(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn initial_letters_and_unknown_dash() {
+        assert_eq!(initial_letter("claude"), 'C');
+        assert_eq!(initial_letter("codex"), 'X');
+        assert_eq!(initial_letter("antigravity"), 'G');
+        assert_eq!(initial_letter("gemini"), 'G');
+        assert_eq!(initial_letter("copilot"), 'P');
+        assert_eq!(initial_letter("meshy"), 'M');
+        assert_eq!(initial_letter("zeta"), 'Z');
+        // Custom providers: the letter comes from the name, not from the `ozel:` prefix.
+        assert_eq!(initial_letter("ozel:Demo:havuz:x"), 'D');
+        assert_eq!(initial_letter("ozel:claude"), 'C');
+        assert_eq!(initial_letter("ozel:Demo:2"), 'D');
+        assert_eq!(initial_letter("ozel:ozel%3ADemo"), 'O');
+        assert_eq!(initial_letter("ozel:ozel%3Aclaude:havuz:x"), 'C');
+        assert_eq!(initial_letter("ozel:ozel%3ADemo%3A2:havuz:x"), 'D');
+        assert_eq!(initial_letter("ozel:%3Aüzüm"), 'Ü');
+        assert_eq!(initial_letter("ozel:"), '?');
+        assert_eq!(initial_letter("Demo"), 'D');
+        assert_eq!(Value::Unknown.text(), "\u{2013}");
+    }
     use super::*;
     #[test]
     fn pending_shell_event_is_not_queued_twice() {
@@ -905,6 +973,59 @@ mod tests {
         }];
         assert_eq!(Value::from_pool(&pool, now), Value::Credits(439.0));
         assert_eq!(Value::from_pool(&pool, now).ratio(), None);
+    }
+    #[test]
+    fn placement_rejects_empty_or_huge_widths() {
+        let bar = RECT {
+            left: 0,
+            top: 1032,
+            right: 1920,
+            bottom: 1080,
+        };
+        let tray = RECT {
+            left: 1603,
+            right: 1920,
+            ..bar
+        };
+        assert!(placement(bar, tray, &[], 1120, 0, 80, 1.0).is_none());
+        assert!(placement(bar, tray, &[], 1120, 200, -5, 1.0).is_none());
+        assert!(placement(bar, tray, &[], 1120, i32::MAX, i32::MAX, 1.0).is_none());
+        assert!(placement(bar, tray, &[], i32::MIN, i32::MAX, i32::MAX, 1.0).is_none());
+        assert_eq!(credit_label(f64::NAN), "0");
+        assert!(credit_label(1e300).len() < 16);
+    }
+    #[test]
+    fn unlimited_ring_uses_the_text_colour() {
+        let mut fonts = Fonts::load().unwrap();
+        let now: Time = "2026-12-19T20:00:00Z".parse().unwrap();
+        let snapshot = Snapshot {
+            pools: vec![Pool {
+                key: "copilot".into(),
+                windows: vec![crate::model::Window {
+                    name: "premium".into(),
+                    unlimited: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let theme = Theme::new(false, &[]);
+        let instant = Instant::now();
+        let items = items(&snapshot, &["copilot".into()], now, instant, Vec::new());
+        let pm = image(&mut fonts, &items, 48, 1.0, true, theme, None, instant).unwrap();
+        // No pixel of the compact widget has the success colour's green tint.
+        assert!(
+            pm.data()
+                .chunks(4)
+                .all(|p| { p[3] <= 1 || (p[1].abs_diff(p[0]) <= 8 && p[1].abs_diff(p[2]) <= 8) })
+        );
+    }
+    #[test]
+    fn arc_ignores_a_nan_sweep() {
+        let mut pm = Pixmap::new(32, 32).unwrap();
+        arc(&mut pm, (16.0, 16.0), 1.0, 0.0, f32::NAN, [255; 4], 255);
+        assert!(pm.data().iter().all(|b| *b == 0));
     }
     #[test]
     fn positions() {

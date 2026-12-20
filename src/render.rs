@@ -1,31 +1,50 @@
 use crate::i18n;
 use crate::model::{self, Mode, Pool, Snapshot, Time};
 use crate::storage::{self, History};
-use ab_glyph::{
-    Font, FontVec, GlyphId, Outline, OutlinedGlyph, PxScaleFactor, ScaleFont, VariableFont, point,
-};
+use std::{collections::HashMap, mem::ManuallyDrop};
 use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
+use windows::{
+    Win32::{
+        Foundation::{POINT, RECT},
+        Graphics::{
+            DirectWrite::*,
+            Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint},
+        },
+    },
+    core::{BOOL, Interface, PCWSTR, w},
+};
 
 use crate::theme::{Rgba, Theme};
 
-pub(crate) fn provider(key: &str, theme: Theme) -> Rgba {
-    match key {
-        "claude" => [217, 119, 87, 255],
-        "codex" if theme.light => [26, 26, 26, 255],
-        "codex" => [232, 232, 232, 255],
-        "antigravity" | "gemini" => [87, 166, 255, 255],
-        "copilot" => [143, 163, 184, 255],
-        "meshy" => [196, 224, 90, 255],
-        _ => theme.unknown,
+/// Hard cap on glyphs drawn or measured in one text run.
+const MAX_GLYPHS: usize = 512;
+/// Cached glyph entries per face before the cache starts over.
+const GLYPH_CACHE_MAX: usize = 4096;
+/// Longest plan or window name the panel shows.
+const NAME_CHARS: usize = 64;
+/// Lines a detail note may take.
+const NOTE_LINES: usize = 3;
+/// Characters a wrapped text is examined for before it is cut.
+const WRAP_CHARS: usize = 4096;
+
+/// `s` cut to `max` characters, with an ellipsis when it was longer.
+fn limit_chars(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…", s[..end].trim_end()),
+        None => s.into(),
     }
 }
+
 pub struct Fonts {
-    regular: FontVec,
-    bold: Option<FontVec>,
-    variable: bool,
+    text: Option<TextFamily>,
     icons: Option<Icons>,
     /// Physical pixel rows (top, bottom) text may touch; set only while a card detail slides.
     clip: Option<(i32, i32)>,
+    factory: IDWriteFactory2,
+    /// System text gamma and enhanced contrast (grayscale) for DirectWrite-style blending.
+    gamma: f32,
+    contrast: f32,
+    luts: HashMap<u8, Box<[u8; 256]>>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Glyph {
@@ -34,95 +53,237 @@ enum Glyph {
     Down,
     Up,
 }
+/// One DirectWrite font face plus the metrics and glyph lookups it needs.
+struct Face {
+    face: IDWriteFontFace,
+    units: f32,
+    ascent: f32,
+    descent: f32,
+    /// char -> (glyph index, design-unit advance)
+    glyphs: HashMap<char, (u16, f32)>,
+}
+impl Face {
+    fn new(face: IDWriteFontFace) -> Self {
+        let mut m = DWRITE_FONT_METRICS::default();
+        unsafe { face.GetMetrics(&mut m) };
+        Self {
+            face,
+            units: f32::from(m.designUnitsPerEm.max(1)),
+            ascent: f32::from(m.ascent),
+            descent: f32::from(m.descent),
+            glyphs: HashMap::new(),
+        }
+    }
+    fn metrics(&self, index: u16) -> Option<DWRITE_GLYPH_METRICS> {
+        let mut m = DWRITE_GLYPH_METRICS::default();
+        unsafe { self.face.GetDesignGlyphMetrics(&index, 1, &mut m, false) }
+            .ok()
+            .map(|()| m)
+    }
+    fn glyph(&mut self, c: char) -> (u16, f32) {
+        if let Some(g) = self.glyphs.get(&c) {
+            return *g;
+        }
+        let cp = u32::from(c);
+        let mut index = 0u16;
+        let _ = unsafe { self.face.GetGlyphIndices(&cp, 1, &mut index) };
+        let advance = self.metrics(index).map_or(0.0, |m| m.advanceWidth as f32);
+        if self.glyphs.len() >= GLYPH_CACHE_MAX {
+            self.glyphs.clear();
+        }
+        self.glyphs.insert(c, (index, advance));
+        (index, advance)
+    }
+}
+struct TextFamily {
+    family: IDWriteFontFamily,
+    faces: HashMap<(u32, u32), Face>,
+}
+impl TextFamily {
+    fn face(&mut self, weight: f32, px: f32) -> Option<&mut Face> {
+        // Optical size only matters for variable fonts; the key stays valid either way.
+        let key = (
+            weight.round() as u32,
+            (px.clamp(8.0, 36.0) * 2.0).round() as u32,
+        );
+        if !self.faces.contains_key(&key) {
+            let face = make_face(&self.family, key.0 as f32, key.1 as f32 / 2.0)?;
+            self.faces.insert(key, Face::new(face));
+        }
+        self.faces.get_mut(&key)
+    }
+}
+fn make_face(family: &IDWriteFontFamily, weight: f32, opsz: f32) -> Option<IDWriteFontFace> {
+    unsafe {
+        let font = family
+            .GetFirstMatchingFont(
+                DWRITE_FONT_WEIGHT(weight as i32),
+                DWRITE_FONT_STRETCH_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+            )
+            .ok()?;
+        let face = font.CreateFontFace().ok()?;
+        if let Ok(f5) = face.cast::<IDWriteFontFace5>()
+            && f5.HasVariations().as_bool()
+        {
+            let axes = [
+                DWRITE_FONT_AXIS_VALUE {
+                    axisTag: DWRITE_FONT_AXIS_TAG_WEIGHT,
+                    value: weight,
+                },
+                DWRITE_FONT_AXIS_VALUE {
+                    axisTag: DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE,
+                    value: opsz,
+                },
+            ];
+            if let Some(varied) = f5
+                .GetFontResource()
+                .and_then(|r| r.CreateFontFace(DWRITE_FONT_SIMULATIONS_NONE, &axes))
+                .ok()
+                .and_then(|f| f.cast::<IDWriteFontFace>().ok())
+            {
+                return Some(varied);
+            }
+        }
+        Some(face)
+    }
+}
+fn family(collection: &IDWriteFontCollection, names: &[PCWSTR]) -> Option<IDWriteFontFamily> {
+    for name in names {
+        let (mut index, mut exists) = (0u32, BOOL(0));
+        unsafe {
+            if collection
+                .FindFamilyName(*name, &mut index, &mut exists)
+                .is_ok()
+                && exists.as_bool()
+                && let Ok(f) = collection.GetFontFamily(index)
+            {
+                return Some(f);
+            }
+        }
+    }
+    None
+}
 struct Icons {
-    refresh: Outline,
-    settings: Outline,
-    down: Option<Outline>,
-    up: Option<Outline>,
-    units_per_em: f32,
+    face: Face,
+    refresh: u16,
+    settings: u16,
+    down: Option<u16>,
+    up: Option<u16>,
 }
 impl Icons {
-    fn load(font: FontVec) -> Option<Self> {
-        let refresh = font.glyph_id('\u{E72C}');
-        let settings = font.glyph_id('\u{E713}');
-        if refresh == GlyphId(0) || settings == GlyphId(0) {
-            return None;
-        }
+    fn load(collection: &IDWriteFontCollection) -> Option<Self> {
+        let fam = family(
+            collection,
+            &[w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets")],
+        )?;
+        let mut face = Face::new(make_face(&fam, 400.0, 16.0)?);
+        let mut id = |c: char| Some(face.glyph(c).0).filter(|i| *i != 0);
+        let refresh = id('\u{E72C}')?;
+        let settings = id('\u{E713}')?;
+        let down = id('\u{E70D}');
+        let up = id('\u{E70E}');
         Some(Self {
-            refresh: font.outline(refresh)?,
-            settings: font.outline(settings)?,
-            down: Some(font.glyph_id('\u{E70D}'))
-                .filter(|id| *id != GlyphId(0))
-                .and_then(|id| font.outline(id)),
-            up: Some(font.glyph_id('\u{E70E}'))
-                .filter(|id| *id != GlyphId(0))
-                .and_then(|id| font.outline(id)),
-            units_per_em: font.units_per_em()?,
+            face,
+            refresh,
+            settings,
+            down,
+            up,
         })
     }
 }
 impl Fonts {
     pub fn load() -> anyhow::Result<Self> {
-        let root = std::path::PathBuf::from(
-            std::env::var_os("WINDIR").unwrap_or_else(|| "C:/Windows".into()),
-        )
-        .join("Fonts");
-        let load = |name: &str| {
-            std::fs::read(root.join(name))
-                .ok()
-                .and_then(|b| FontVec::try_from_vec(b).ok())
-        };
-        // Keep only the two glyph outlines, releasing the icon font's file buffer.
-        let icons = load("SegoeIcons.ttf")
-            .and_then(Icons::load)
-            .or_else(|| load("segmdl2.ttf").and_then(Icons::load));
-        if let Some(regular) = load("SegUIVar.ttf") {
+        unsafe {
+            let factory: IDWriteFactory2 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
+                .map_err(|e| anyhow::anyhow!("DirectWrite başlatılamadı: {e}"))?;
+            let mut collection = None;
+            factory
+                .GetSystemFontCollection(&mut collection, false)
+                .map_err(|e| anyhow::anyhow!("Yazı tipi koleksiyonu alınamadı: {e}"))?;
+            let collection =
+                collection.ok_or_else(|| anyhow::anyhow!("Yazı tipi koleksiyonu yok"))?;
+            let fam = family(
+                &collection,
+                &[
+                    w!("Segoe UI Variable Text"),
+                    w!("Segoe UI Variable"),
+                    w!("Segoe UI Variable Display"),
+                    w!("Segoe UI"),
+                ],
+            )
+            .ok_or_else(|| anyhow::anyhow!("Segoe UI bulunamadı"))?;
+            let icons = Icons::load(&collection);
+            let (mut gamma, mut contrast) = (1.8, 0.5);
+            let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            if let Ok(params) = factory.CreateMonitorRenderingParams(monitor) {
+                gamma = params.GetGamma();
+                contrast = params.GetEnhancedContrast();
+                if let Ok(p1) = params.cast::<IDWriteRenderingParams1>() {
+                    contrast = p1.GetGrayscaleEnhancedContrast();
+                }
+            }
             Ok(Self {
-                regular,
-                bold: None,
-                variable: true,
+                text: Some(TextFamily {
+                    family: fam,
+                    faces: HashMap::new(),
+                }),
                 icons,
                 clip: None,
-            })
-        } else {
-            Ok(Self {
-                regular: load("segoeui.ttf")
-                    .ok_or_else(|| anyhow::anyhow!("Segoe UI bulunamadı"))?,
-                bold: load("segoeuib.ttf"),
-                variable: false,
-                icons,
-                clip: None,
+                factory,
+                gamma: gamma.clamp(1.0, 3.0),
+                contrast: contrast.clamp(0.0, 1.0),
+                luts: HashMap::new(),
             })
         }
     }
-    fn font(&mut self, weight: f32, px: f32) -> &FontVec {
-        if self.variable {
-            self.regular.set_variation(b"wght", weight);
-            self.regular.set_variation(b"opsz", px.clamp(8.0, 36.0));
-            &self.regular
-        } else if weight >= 600.0 {
-            self.bold.as_ref().unwrap_or(&self.regular)
-        } else {
-            &self.regular
-        }
+    fn face(&mut self, weight: f32, px: f32) -> Option<&mut Face> {
+        self.text.as_mut()?.face(weight, px)
     }
     pub(crate) fn width(&mut self, s: &str, px: f32, weight: f32) -> f32 {
-        let font = self.font(weight, px);
-        let scaled = font.as_scaled(font.pt_to_px_scale(px * 0.75).unwrap_or(px.into()));
+        let Some(face) = self.face(weight, px) else {
+            return 0.0;
+        };
+        let scale = px / face.units;
         s.chars()
-            .map(|c| scaled.h_advance(font.glyph_id(if c.is_ascii_digit() { '0' } else { c })))
+            .take(MAX_GLYPHS)
+            .map(|c| face.glyph(if c.is_ascii_digit() { '0' } else { c }).1 * scale)
             .sum()
     }
-    /// `s` shortened with an ellipsis until it fits `max` pixels at `px`.
+    /// `s` shortened with an ellipsis until it fits `max` pixels at `px` (one pass).
     pub(crate) fn fit(&mut self, s: &str, px: f32, weight: f32, max: f32) -> String {
-        if self.width(s, px, weight) <= max {
-            return s.into();
+        let Some(face) = self.face(weight, px) else {
+            return s.chars().take(MAX_GLYPHS).collect();
+        };
+        let scale = px / face.units;
+        let budget = max - face.glyph('…').1 * scale;
+        let (mut total, mut cut, mut fits) = (0.0f32, 0usize, true);
+        for (n, (at, c)) in s.char_indices().enumerate() {
+            if n >= MAX_GLYPHS {
+                fits = false;
+                break;
+            }
+            total += face.glyph(if c.is_ascii_digit() { '0' } else { c }).1 * scale;
+            if total <= budget {
+                cut = at + c.len_utf8();
+            }
+            if total > max {
+                fits = false;
+                break;
+            }
         }
-        let mut out: String = s.into();
-        while !out.is_empty() && self.width(&format!("{out}…"), px, weight) > max {
-            out.pop();
+        if fits {
+            s.into()
+        } else {
+            format!("{}…", s[..cut].trim_end())
         }
-        format!("{}…", out.trim_end())
+    }
+    /// Advance of one character at `px` (digits share the width of `0`).
+    fn char_width(&mut self, c: char, px: f32, weight: f32) -> f32 {
+        let Some(face) = self.face(weight, px) else {
+            return 0.0;
+        };
+        face.glyph(if c.is_ascii_digit() { '0' } else { c }).1 * (px / face.units)
     }
     pub(crate) fn draw(
         &mut self,
@@ -133,98 +294,235 @@ impl Fonts {
         weight: f32,
         rgb: Rgba,
     ) {
-        let clip = self.clip;
-        let font = self.font(weight, px);
-        draw_text(font, pm, s, pos, px, rgb, clip);
+        let (clip, gamma, contrast) = (self.clip, self.gamma, self.contrast);
+        let factory = self.factory.clone();
+        let Some(text) = self.text.as_mut() else {
+            return;
+        };
+        let Some(face) = text.face(weight, px) else {
+            return;
+        };
+        let scale = px / face.units;
+        let (asc, desc) = (face.ascent * scale, face.descent * scale);
+        let baseline = (pos.1 + asc + (px - (asc + desc)) / 2.0).round();
+        let mut indices = Vec::new();
+        let mut advances = Vec::new();
+        let mut offsets = Vec::new();
+        for c in s.chars().take(MAX_GLYPHS) {
+            let (id, natural) = face.glyph(c);
+            let natural = natural * scale;
+            let advance = if c.is_ascii_digit() {
+                face.glyph('0').1 * scale
+            } else {
+                natural
+            };
+            indices.push(id);
+            advances.push(advance);
+            offsets.push(DWRITE_GLYPH_OFFSET {
+                advanceOffset: (advance - natural) / 2.0,
+                ascenderOffset: 0.0,
+            });
+        }
+        let lut = lut(&mut self.luts, gamma, contrast, rgb);
+        render_run(
+            &factory,
+            pm,
+            &face.face,
+            px,
+            &indices,
+            &advances,
+            &offsets,
+            (pos.0, baseline),
+            (rgb, lut),
+            clip,
+        );
     }
     /// Draws an icon-font glyph; false when the font (or that glyph) is unavailable.
     fn glyph(
-        &self,
+        &mut self,
         pm: &mut Pixmap,
         glyph: Glyph,
         center: (f32, f32),
         px: f32,
         color: Rgba,
     ) -> bool {
-        if let Some(icons) = &self.icons {
-            let outline = match glyph {
-                Glyph::Refresh => Some(&icons.refresh),
-                Glyph::Settings => Some(&icons.settings),
-                Glyph::Down => icons.down.as_ref(),
-                Glyph::Up => icons.up.as_ref(),
-            };
-            let Some(outline) = outline else {
-                return false;
-            };
-            let scale = px / icons.units_per_em;
-            let bounds = outline.bounds;
-            let x = center.0 - (bounds.min.x + bounds.max.x) * scale / 2.0;
-            let y = center.1 + (bounds.min.y + bounds.max.y) * scale / 2.0;
-            let glyph = OutlinedGlyph::new(
-                GlyphId(0).with_scale_and_position(px, point(x, y)),
-                outline.clone(),
-                PxScaleFactor {
-                    horizontal: scale,
-                    vertical: scale,
-                },
-            );
-            draw_outline(pm, &glyph, color, None);
-            return true;
-        }
-        false
+        let (gamma, contrast) = (self.gamma, self.contrast);
+        let factory = self.factory.clone();
+        let Some(icons) = &self.icons else {
+            return false;
+        };
+        let Some(index) = (match glyph {
+            Glyph::Refresh => Some(icons.refresh),
+            Glyph::Settings => Some(icons.settings),
+            Glyph::Down => icons.down,
+            Glyph::Up => icons.up,
+        }) else {
+            return false;
+        };
+        let Some(m) = icons.face.metrics(index) else {
+            return false;
+        };
+        let scale = px / icons.face.units;
+        let top = m.verticalOriginY - m.topSideBearing;
+        let bottom = top - (m.advanceHeight as i32 - m.topSideBearing - m.bottomSideBearing);
+        let min_x = m.leftSideBearing as f32;
+        let max_x = m.advanceWidth as f32 - m.rightSideBearing as f32;
+        let x = center.0 - (min_x + max_x) * scale / 2.0;
+        let y = (center.1 + (top + bottom) as f32 * scale / 2.0).round();
+        let lut = lut(&mut self.luts, gamma, contrast, color);
+        let Some(icons) = &self.icons else {
+            return false;
+        };
+        render_run(
+            &factory,
+            pm,
+            &icons.face.face,
+            px,
+            &[index],
+            &[m.advanceWidth as f32 * scale],
+            &[DWRITE_GLYPH_OFFSET::default()],
+            (x, y),
+            (color, lut),
+            None,
+        );
+        true
     }
 }
-fn draw_text(
-    font: &FontVec,
-    pm: &mut Pixmap,
-    s: &str,
-    pos: (f32, f32),
-    px: f32,
+/// Coverage -> alpha table that mimics DirectWrite's gamma and enhanced-contrast text blending
+/// for a given text colour (the background is assumed to be the opposite luminance).
+fn lut(
+    cache: &mut HashMap<u8, Box<[u8; 256]>>,
+    gamma: f32,
+    contrast: f32,
     rgb: Rgba,
+) -> Box<[u8; 256]> {
+    let luma =
+        (0.2126 * f32::from(rgb[0]) + 0.7152 * f32::from(rgb[1]) + 0.0722 * f32::from(rgb[2]))
+            / 255.0;
+    let key = (luma * 255.0).round() as u8;
+    cache
+        .entry(key)
+        .or_insert_with(|| {
+            let src = f32::from(key) / 255.0;
+            let dst = 1.0 - src;
+            let (lin_src, lin_dst) = (src.powf(gamma), dst.powf(gamma));
+            let adjusted = contrast * lin_dst;
+            let apply = |a: f32| a * (adjusted + 1.0) / (a * adjusted + 1.0);
+            let mut t = Box::new([0u8; 256]);
+            for (i, v) in t.iter_mut().enumerate() {
+                let a = i as f32 / 255.0;
+                let out = if (src - dst).abs() < 1.0 / 256.0 {
+                    a
+                } else {
+                    let srca = apply(a).clamp(0.0, 1.0);
+                    let lin = lin_src * srca + (1.0 - srca) * lin_dst;
+                    ((lin.powf(1.0 / gamma) - dst) / (src - dst)).clamp(0.0, 1.0)
+                };
+                *v = (out * 255.0).round() as u8;
+            }
+            t
+        })
+        .clone()
+}
+#[allow(clippy::too_many_arguments)]
+fn render_run(
+    factory: &IDWriteFactory2,
+    pm: &mut Pixmap,
+    face: &IDWriteFontFace,
+    px: f32,
+    indices: &[u16],
+    advances: &[f32],
+    offsets: &[DWRITE_GLYPH_OFFSET],
+    origin: (f32, f32),
+    (color, lut): (Rgba, Box<[u8; 256]>),
     clip: Option<(i32, i32)>,
 ) {
-    let scale = font.pt_to_px_scale(px * 0.75).unwrap_or(px.into());
-    let scaled = font.as_scaled(scale);
-    let mut pen = pos.0;
-    let baseline = pos.1 + scaled.ascent() + (px - scaled.height()) / 2.0;
-    for c in s.chars() {
-        let id = font.glyph_id(c);
-        let natural_advance = scaled.h_advance(id);
-        let advance = if c.is_ascii_digit() {
-            scaled.h_advance(font.glyph_id('0'))
-        } else {
-            natural_advance
-        };
-        if let Some(g) = font.outline_glyph(id.with_scale_and_position(
-            scale,
-            point(pen + (advance - natural_advance) / 2.0, baseline),
-        )) {
-            draw_outline(pm, &g, rgb, clip);
-        }
-        pen += advance;
+    if indices.is_empty()
+        || indices.len() > MAX_GLYPHS
+        || advances.len() < indices.len()
+        || offsets.len() < indices.len()
+        || !px.is_finite()
+        || px <= 0.0
+        || !origin.0.is_finite()
+        || !origin.1.is_finite()
+    {
+        return;
     }
-}
-fn draw_outline(pm: &mut Pixmap, glyph: &OutlinedGlyph, color: Rgba, clip: Option<(i32, i32)>) {
+    let run = DWRITE_GLYPH_RUN {
+        fontFace: ManuallyDrop::new(Some(face.clone())),
+        fontEmSize: px,
+        glyphCount: indices.len() as u32, // <= MAX_GLYPHS
+        glyphIndices: indices.as_ptr(),
+        glyphAdvances: advances.as_ptr(),
+        glyphOffsets: offsets.as_ptr(),
+        isSideways: BOOL(0),
+        bidiLevel: 0,
+    };
+    let analysis = unsafe {
+        factory.CreateGlyphRunAnalysis(
+            &run,
+            None,
+            DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+            DWRITE_MEASURING_MODE_NATURAL,
+            DWRITE_GRID_FIT_MODE_ENABLED,
+            DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+            origin.0,
+            origin.1,
+        )
+    };
+    drop(ManuallyDrop::into_inner(run.fontFace));
+    let Ok(analysis) = analysis else {
+        return;
+    };
+    let Ok(bounds) = (unsafe { analysis.GetAlphaTextureBounds(DWRITE_TEXTURE_ALIASED_1x1) }) else {
+        return;
+    };
+    // Only the part that lands on the pixmap (and inside the clip rows) is rasterised.
     let (w, h) = (pm.width() as i32, pm.height() as i32);
-    let bounds = glyph.px_bounds();
-    glyph.draw(|x, y, coverage| {
-        let x = bounds.min.x as i32 + x as i32;
-        let y = bounds.min.y as i32 + y as i32;
-        if x >= 0
-            && y >= 0
-            && x < w
-            && y < h
-            && clip.is_none_or(|(top, bottom)| y >= top && y < bottom)
-        {
-            let i = ((y * w + x) * 4) as usize;
-            let d = &mut pm.data_mut()[i..i + 4];
-            let a = coverage.clamp(0.0, 1.0) * color[3] as f32 / 255.0;
-            for k in 0..3 {
-                d[k] = (color[k] as f32 * a + d[k] as f32 * (1.0 - a)).round() as u8;
+    let (clip_top, clip_bottom) = clip.map_or((0, h), |(t, b)| (t.max(0), b.min(h)));
+    let target = RECT {
+        left: bounds.left.max(0),
+        top: bounds.top.max(clip_top),
+        right: bounds.right.min(w),
+        bottom: bounds.bottom.min(clip_bottom),
+    };
+    if target.right <= target.left || target.bottom <= target.top {
+        return;
+    }
+    let (bw, bh) = (
+        (target.right - target.left) as usize,
+        (target.bottom - target.top) as usize,
+    );
+    let Some(len) = bw.checked_mul(bh) else {
+        return;
+    };
+    let mut tex = vec![0u8; len];
+    if unsafe { analysis.CreateAlphaTexture(DWRITE_TEXTURE_ALIASED_1x1, &target, &mut tex) }
+        .is_err()
+    {
+        return;
+    }
+    let width = w as usize;
+    let data = pm.data_mut();
+    for ty in 0..bh {
+        let y = target.top as usize + ty;
+        for tx in 0..bw {
+            let cov = tex[ty * bw + tx];
+            if cov == 0 {
+                continue;
             }
-            d[3] = (255.0 * a + d[3] as f32 * (1.0 - a)).round() as u8;
+            let x = target.left as usize + tx;
+            let i = (y * width + x) * 4;
+            let Some(d) = data.get_mut(i..i + 4) else {
+                continue;
+            };
+            let a = f32::from(lut[cov as usize]) / 255.0 * f32::from(color[3]) / 255.0;
+            for k in 0..3 {
+                d[k] = (f32::from(color[k]) * a + f32::from(d[k]) * (1.0 - a)).round() as u8;
+            }
+            d[3] = (255.0 * a + f32::from(d[3]) * (1.0 - a)).round() as u8;
         }
-    });
+    }
 }
 pub(crate) fn paint(rgb: Rgba, alpha: u8) -> Paint<'static> {
     let mut p = Paint::default();
@@ -268,6 +566,11 @@ fn round(pm: &mut Pixmap, rect: (f32, f32, f32, f32), r: f32, rgb: Rgba, scale: 
     }
 }
 fn credit_icon_label(balance: f64) -> String {
+    let balance = if balance.is_finite() {
+        balance.clamp(0.0, 1e9)
+    } else {
+        0.0
+    };
     if balance >= 1000.0 {
         format!("{:.0}k", balance / 1000.0)
     } else {
@@ -281,8 +584,8 @@ pub fn icon(
     initial: bool,
     size: u32,
     theme: Theme,
-) -> Pixmap {
-    let mut pm = Pixmap::new(size, size).unwrap();
+) -> Option<Pixmap> {
+    let mut pm = Pixmap::new(size, size)?;
     let n = size as f32;
     round(&mut pm, (0.0, 0.0, n, n), 2.0, theme.base, 1.0);
     // The empty-state icon (nothing detected) is a single gray "…".
@@ -348,20 +651,7 @@ pub fn icon(
             color,
         );
     }
-    let d = if size <= 20 { 3.0 } else { 4.0 };
-    if empty_state {
-        return pm;
-    }
-    if let Some(path) = PathBuilder::from_circle(n - d / 2.0 - 1.0, d / 2.0 + 1.0, d / 2.0) {
-        pm.fill_path(
-            &path,
-            &paint(provider(&p.key, theme), 255),
-            tiny_skia::FillRule::Winding,
-            Transform::identity(),
-            None,
-        );
-    }
-    pm
+    Some(pm)
 }
 
 const CARD_X: f32 = 12.0;
@@ -393,6 +683,7 @@ struct Headline {
 }
 /// First letter upper-cased ("max" -> "Max"); the rest stays as reported.
 fn plan_label(plan: &str) -> String {
+    let plan = limit_chars(plan, NAME_CHARS);
     let mut chars = plan.chars();
     match chars.next() {
         Some(first) if first.is_lowercase() => first.to_uppercase().chain(chars).collect(),
@@ -533,36 +824,64 @@ impl<'a> Draw<'a> {
     ) -> f32 {
         let mut lines: Vec<String> = Vec::new();
         let mut line = String::new();
-        for word in s.split_whitespace() {
-            let next = if line.is_empty() {
-                word.to_owned()
-            } else {
-                format!("{line} {word}")
-            };
-            if self.fonts.width(&next, 12.0, 400.0) > width && !line.is_empty() {
+        let mut line_w = 0.0f32;
+        let space_w = self.fonts.char_width(' ', 12.0, 400.0);
+        let (mut seen, mut cut) = (0usize, false);
+        'words: for word in s.split_whitespace() {
+            // Only a non-empty line can overflow by appending a word; measure just
+            // until the overflow is certain or the character budget is used up.
+            let mut overflow = false;
+            if !line.is_empty() {
+                let mut need = line_w + space_w;
+                for c in word.chars().take(WRAP_CHARS) {
+                    need += self.fonts.char_width(c, 12.0, 400.0);
+                    if need > width {
+                        overflow = true;
+                        break;
+                    }
+                }
+            }
+            if overflow {
                 lines.push(std::mem::take(&mut line));
+                line_w = 0.0;
+                if lines.len() > max_lines {
+                    cut = true;
+                    break 'words;
+                }
             }
             if !line.is_empty() {
                 line.push(' ');
+                line_w += space_w;
             }
             for c in word.chars() {
-                line.push(c);
-                if self.fonts.width(&line, 12.0, 400.0) > width {
-                    line.pop();
-                    lines.push(std::mem::take(&mut line));
-                    line.push(c);
+                seen += 1;
+                if seen > WRAP_CHARS {
+                    cut = true;
+                    break 'words;
                 }
+                let cw = self.fonts.char_width(c, 12.0, 400.0);
+                if line_w + cw > width && !line.is_empty() {
+                    lines.push(std::mem::take(&mut line));
+                    line_w = 0.0;
+                    if lines.len() > max_lines {
+                        cut = true;
+                        break 'words;
+                    }
+                }
+                line.push(c);
+                line_w += cw;
             }
         }
-        if !line.is_empty() {
+        if !cut && !line.is_empty() {
             lines.push(line);
         }
         if lines.len() > max_lines {
             lines.truncate(max_lines);
-            if let Some(last) = lines.pop() {
-                let cut = self.fit(&format!("{last}…"), 12.0, 400.0, width);
-                lines.push(cut);
-            }
+            cut = true;
+        }
+        if cut && let Some(last) = lines.pop() {
+            let cut = self.fit(&format!("{last}…"), 12.0, 400.0, width);
+            lines.push(cut);
         }
         for line in &lines {
             self.text(line, x, y, 12.0, 400.0, color);
@@ -662,6 +981,36 @@ impl<'a> Draw<'a> {
         self.line(&label, INNER_X, top, 12.0, 16.0, 400.0, secondary);
         self.right_line(value, INNER_R, top, 12.0, 16.0, 400.0, color);
     }
+    /// Label on the left; a secondary value and an optional tertiary tail on the
+    /// right, measured together so the pair stays right-aligned.
+    fn row_pair(
+        &mut self,
+        label: &str,
+        first: (String, Rgba),
+        tail: Option<String>,
+        tail_color: Rgba,
+        top: f32,
+    ) {
+        let first_w = self.fonts.width(&first.0, 12.0, 400.0);
+        let tail_w = tail
+            .as_deref()
+            .map_or(0.0, |t| self.fonts.width(t, 12.0, 400.0));
+        let label = self.fit(label, 12.0, 400.0, INNER_W - first_w - tail_w - 8.0);
+        let secondary = self.theme.secondary;
+        self.line(&label, INNER_X, top, 12.0, 16.0, 400.0, secondary);
+        self.line(
+            &first.0,
+            INNER_R - tail_w - first_w,
+            top,
+            12.0,
+            16.0,
+            400.0,
+            first.1,
+        );
+        if let Some(tail) = tail {
+            self.line(&tail, INNER_R - tail_w, top, 12.0, 16.0, 400.0, tail_color);
+        }
+    }
     /// Compact window rows: one caption line and a progress bar each.
     fn rows(&mut self, p: &Pool, now: Time, mut y: f32) -> f32 {
         let shown: Vec<_> = p.windows.iter().filter(|w| !w.extra()).collect();
@@ -689,35 +1038,35 @@ impl<'a> Draw<'a> {
                         self.theme.secondary,
                     )
                 };
-                self.row_text(&w.label(), &value, color, y);
+                self.row_text(&window_label(p, w), &value, color, y);
                 y += 16.0;
                 continue;
             }
-            let (value, color) = match left {
-                Some(v) => {
-                    let mut s = i18n::tooltip_percent(v);
-                    if let Some(t) = w.reset {
-                        s.push_str(&format!(" · {}", i18n::duration((t - now).num_seconds())));
-                    }
-                    (s, self.theme.secondary)
-                }
-                None => (i18n::t("unknown").into(), self.theme.unknown),
+            let (secondary, tertiary) = (self.theme.secondary, self.theme.tertiary);
+            let (first, second) = match left {
+                Some(v) => (
+                    (i18n::tooltip_percent(v), secondary),
+                    w.reset
+                        .map(|t| format!(" · {}", i18n::duration((t - now).num_seconds()))),
+                ),
+                None => (("\u{2013}".into(), self.theme.unknown), None),
             };
-            self.row_text(&w.label(), &value, color, y);
+            self.row_pair(&window_label(p, w), first, second, tertiary, y);
             y += 20.0;
             if let Some(pm) = &mut self.pm {
                 progress_bar(pm, self.theme, self.scale, y - self.offset, left);
             }
             if let Some(v) = marker_fraction(w, now)
+                && let Some(pos) = marker_position(v)
                 && let Some(pm) = &mut self.pm
                 && let Some(r) = Rect::from_xywh(
-                    (INNER_X + 303.0 * v) * self.scale,
-                    (y - self.offset - 3.0) * self.scale,
+                    (INNER_X + pos) * self.scale,
+                    (y - self.offset - 1.0) * self.scale,
                     self.scale,
-                    9.0 * self.scale,
+                    5.0 * self.scale,
                 )
             {
-                pm.fill_rect(r, &paint(self.theme.text, 179), Transform::identity(), None);
+                pm.fill_rect(r, &paint(self.theme.text, 102), Transform::identity(), None);
             }
             y += 3.0;
         }
@@ -737,7 +1086,7 @@ impl<'a> Draw<'a> {
         let mut any = false;
         macro_rules! note {
             ($text:expr, $color:expr) => {
-                note!($text, $color, usize::MAX)
+                note!($text, $color, NOTE_LINES)
             };
             ($text:expr, $color:expr, $lines:expr) => {{
                 if any {
@@ -748,7 +1097,7 @@ impl<'a> Draw<'a> {
             }};
         }
         for w in p.windows.iter().filter(|w| !w.extra()) {
-            let label = w.label();
+            let label = window_label(p, w);
             let credits = (p.key == "meshy").then(|| w.credit_balance(now)).flatten();
             if w.unlimited || credits.is_some() {
                 if let Some(t) = w.reset {
@@ -865,16 +1214,7 @@ impl<'a> Draw<'a> {
         };
         let value_w = self.fonts.width(&head.text, value_px, value_weight);
         let value_left = INNER_R - 12.0 - 8.0 - value_w;
-        // 8 px provider dot centered on the 20 px name line.
-        self.rect(
-            INNER_X,
-            y + 6.0,
-            8.0,
-            8.0,
-            4.0,
-            provider(&p.key, self.theme),
-        );
-        let text_x = INNER_X + 8.0 + 12.0;
+        let text_x = INNER_X;
         let name = self.fit(
             model::pool_name(&p.key),
             14.0,
@@ -885,8 +1225,8 @@ impl<'a> Draw<'a> {
         self.line(&name, text_x, y, 14.0, 20.0, 400.0, primary);
         if let Some(sub) = &sub {
             let sub = self.fit(sub, 12.0, 400.0, INNER_R - 12.0 - 8.0 - text_x);
-            let secondary = self.theme.secondary;
-            self.line(&sub, text_x, y + 20.0, 12.0, 16.0, 400.0, secondary);
+            let tertiary = self.theme.tertiary;
+            self.line(&sub, text_x, y + 20.0, 12.0, 16.0, 400.0, tertiary);
         }
         self.right_line(
             &head.text,
@@ -1046,8 +1386,56 @@ fn marker_fraction(w: &model::Window, now: Time) -> Option<f32> {
     w.left(now)?;
     Some((1.0 - w.elapsed(now)?) as f32)
 }
+/// Offset of the 1 px time mark from the bar's left end; none when it would sit
+/// within 2 px of either end.
+fn marker_position(fraction: f32) -> Option<f32> {
+    let pos = 303.0 * fraction;
+    (pos.is_finite() && pos >= 2.0 && 303.0 - pos >= 2.0).then_some(pos)
+}
+/// Window name without the card's provider prefix ("Gemini 5 saatlik" on the
+/// "Gemini (Antigravity)" card -> "5 saatlik"), capped to `NAME_CHARS`.
+fn window_label(p: &Pool, w: &model::Window) -> String {
+    let label = w.label();
+    let first = model::pool_name(&p.key)
+        .split_whitespace()
+        .next()
+        .unwrap_or_default();
+    let n = first.chars().count();
+    let head: Vec<char> = label.chars().take(n + 1).collect();
+    let matches = n > 0
+        && head.len() == n + 1
+        && head[n] == ' '
+        && head[..n].iter().collect::<String>().to_lowercase() == first.to_lowercase();
+    let rest: String = label.chars().skip(n + 1).collect();
+    if matches && !rest.trim().is_empty() {
+        limit_chars(&upper_first(rest.trim_start(), i18n::current()), NAME_CHARS)
+    } else {
+        limit_chars(&label, NAME_CHARS)
+    }
+}
+/// Uppercases the first character; the dotted/dotless i rule ('i' -> 'İ',
+/// 'ı' -> 'I') applies only in Turkish.
+fn upper_first(s: &str, lang: i18n::Lang) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        None => String::new(),
+        Some(c) => {
+            let head: String = match (lang, c) {
+                (i18n::Lang::Tr, 'i') => "İ".into(),
+                (i18n::Lang::Tr, 'ı') => "I".into(),
+                _ => c.to_uppercase().collect(),
+            };
+            head + chars.as_str()
+        }
+    }
+}
 fn progress_bar(pm: &mut Pixmap, theme: Theme, scale: f32, y: f32, left: Option<f64>) {
-    round(pm, (28.0, y + 1.0, 304.0, 1.0), 0.5, theme.tertiary, scale);
+    let track = if left.is_some() {
+        theme.tertiary
+    } else {
+        theme.unknown
+    };
+    round(pm, (28.0, y + 1.0, 304.0, 1.0), 0.5, track, scale);
     if let Some(v) = left {
         round(
             pm,
@@ -1100,6 +1488,8 @@ pub struct PanelStyle<'a> {
     pub acrylic: bool,
     pub hover: Option<Button>,
     pub scroll_hover: bool,
+    /// The pointer is over the panel: only then the scrollbar shows.
+    pub pointer_inside: bool,
     /// Index of the card under the pointer (subtle-hover fill).
     pub hover_card: Option<usize>,
     /// Index of the keyboard-focused card (2 px focus ring).
@@ -1116,6 +1506,7 @@ impl PanelStyle<'_> {
             acrylic: false,
             hover: None,
             scroll_hover: false,
+            pointer_inside: false,
             hover_card: None,
             focus: None,
             expanded: None,
@@ -1156,7 +1547,7 @@ pub fn panel(
     d.content(s, history, now);
     let cards = std::mem::take(&mut d.cards);
     d.offset = 0.0;
-    if max_scroll > 0.0 {
+    if max_scroll > 0.0 && style.pointer_inside {
         let track = (top - 24.0).max(1.0);
         let thumb = (track * top / full).max(12.0).min(track);
         let y = 12.0 + (track - thumb) * scroll.clamp(0.0, max_scroll) / max_scroll;
@@ -1198,7 +1589,7 @@ pub fn panel(
         refresh_width,
         settings_width,
     };
-    d.text(&updated, 12.0, top + 18.0, 12.0, 400.0, theme.secondary);
+    d.text(&updated, 16.0, top + 18.0, 12.0, 400.0, theme.tertiary);
     for (button, x, width, label) in [
         (
             Button::Refresh,
@@ -1262,8 +1653,17 @@ pub fn icon_rgba(pm: &Pixmap) -> Vec<u8> {
     }
     data
 }
-pub fn icon_sheet(fonts: &mut Fonts, snapshot: &Snapshot, now: Time, theme: Theme) -> Pixmap {
-    let mut image = Pixmap::new(380, (snapshot.pools.len().max(1) as u32) * 48 + 16).unwrap();
+pub fn icon_sheet(
+    fonts: &mut Fonts,
+    snapshot: &Snapshot,
+    now: Time,
+    theme: Theme,
+) -> Option<Pixmap> {
+    let height = u32::try_from(snapshot.pools.len().max(1))
+        .ok()?
+        .checked_mul(48)?
+        .checked_add(16)?;
+    let mut image = Pixmap::new(380, height)?;
     image.fill(Color::from_rgba8(
         theme.base[0],
         theme.base[1],
@@ -1272,16 +1672,19 @@ pub fn icon_sheet(fonts: &mut Fonts, snapshot: &Snapshot, now: Time, theme: Them
     ));
     for (index, pool) in snapshot.pools.iter().enumerate() {
         let y = 8 + index as i32 * 48;
+        let name = fonts.fit(model::pool_name(&pool.key), 13.0, 600.0, 200.0);
         fonts.draw(
             &mut image,
-            model::pool_name(&pool.key),
+            &name,
             (16.0, y as f32 + 12.0),
             13.0,
             600.0,
             theme.text,
         );
         for (x, size) in [(224, 16), (268, 24), (316, 32)] {
-            let pm = icon(fonts, pool, now, false, size, theme);
+            let Some(pm) = icon(fonts, pool, now, false, size, theme) else {
+                continue;
+            };
             image.draw_pixmap(
                 x,
                 y + (40 - size as i32) / 2,
@@ -1292,11 +1695,18 @@ pub fn icon_sheet(fonts: &mut Fonts, snapshot: &Snapshot, now: Time, theme: Them
             );
         }
     }
-    image
+    Some(image)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn upper_first_dotted_i_only_in_turkish() {
+        assert_eq!(upper_first("ilk", i18n::Lang::Tr), "İlk");
+        assert_eq!(upper_first("ılık", i18n::Lang::Tr), "Ilık");
+        assert_eq!(upper_first("image", i18n::Lang::En), "Image");
+        assert_eq!(upper_first("", i18n::Lang::En), "");
+    }
     #[test]
     fn remaining_and_equal_pace_marker() {
         let now: Time = "2026-12-19T20:00:00Z".parse().unwrap();
@@ -1370,7 +1780,7 @@ mod tests {
             ..Default::default()
         };
         let theme = Theme::new(false, &[]);
-        let pm = icon(&mut fonts, &pool, now, false, 32, theme);
+        let pm = icon(&mut fonts, &pool, now, false, 32, theme).unwrap();
         // Top of the ring is in the "ok" color, the center is empty (no text).
         let top = pixel(&pm, 16, 8);
         assert!(
@@ -1382,7 +1792,7 @@ mod tests {
             key: "kotam".into(),
             ..Default::default()
         };
-        let pm = icon(&mut fonts, &empty, now, false, 32, theme);
+        let pm = icon(&mut fonts, &empty, now, false, 32, theme).unwrap();
         // Only gray: no provider dot and nothing colored.
         assert!(
             pm.data()
@@ -1401,8 +1811,48 @@ mod tests {
         let mut unknown = Pixmap::new(360, 12).unwrap();
         progress_bar(&mut unknown, theme, 1.0, 4.0, None);
         assert_eq!(pixel(&unknown, 100, 4), [0; 4]);
-        assert_eq!(pixel(&unknown, 100, 5), [139; 4]);
+        // The unknown track uses the `unknown` colour, not the regular track colour.
+        let mut expected = Pixmap::new(360, 12).unwrap();
+        round(
+            &mut expected,
+            (28.0, 5.0, 304.0, 1.0),
+            0.5,
+            theme.unknown,
+            1.0,
+        );
+        assert_eq!(pixel(&unknown, 100, 5), pixel(&expected, 100, 5));
+        assert_ne!(pixel(&unknown, 100, 5), pixel(&known, 300, 5));
         assert_eq!(pixel(&unknown, 100, 6), [0; 4]);
+    }
+    #[test]
+    fn time_mark_skips_the_bar_ends() {
+        assert_eq!(marker_position(0.5), Some(151.5));
+        assert_eq!(marker_position(0.0), None);
+        assert_eq!(marker_position(1.0), None);
+        assert_eq!(marker_position(1.0 / 303.0), None);
+        assert_eq!(marker_position(2.0 / 303.0), Some(2.0));
+        assert_eq!(marker_position(f32::NAN), None);
+    }
+    #[test]
+    fn window_label_drops_the_provider_prefix() {
+        let pool = |key: &str| Pool {
+            key: key.into(),
+            ..Default::default()
+        };
+        let win = |name: &str| model::Window {
+            name: name.into(),
+            ..Default::default()
+        };
+        let gemini = pool("antigravity");
+        assert_eq!(window_label(&gemini, &win("Gemini 5 saatlik")), "5 saatlik");
+        assert_eq!(window_label(&gemini, &win("gemini Pro")), "Pro");
+        assert_eq!(window_label(&gemini, &win("Gemini haftalık")), "Haftalık");
+        assert_eq!(window_label(&gemini, &win("Gemini ilk")), "İlk");
+        assert_eq!(window_label(&gemini, &win("Gemini ısı")), "Isı");
+        assert_eq!(window_label(&gemini, &win("Geminiler 5")), "Geminiler 5");
+        assert_eq!(window_label(&gemini, &win("Gemini")), "Gemini");
+        assert_eq!(window_label(&gemini, &win("Gemini ")), "Gemini ");
+        assert_eq!(window_label(&pool("claude"), &win("Pro")), "Pro");
     }
     #[test]
     fn panel_backdrop_and_footer_hit_regions() {
@@ -1652,7 +2102,98 @@ mod tests {
         assert_eq!(head.color, theme.unknown);
     }
     #[test]
+    fn limit_chars_cuts_with_an_ellipsis() {
+        assert_eq!(limit_chars("abc", 3), "abc");
+        assert_eq!(limit_chars("abcd", 3), "abc…");
+        assert_eq!(limit_chars("ab cd", 3), "ab…");
+        assert_eq!(limit_chars("", 0), "");
+        assert_eq!(
+            plan_label(&"x".repeat(1000)).chars().count(),
+            NAME_CHARS + 1
+        );
+    }
+    #[test]
+    fn fit_is_single_pass_and_bounded() {
+        let mut fonts = Fonts::load().unwrap();
+        assert_eq!(fonts.fit("Claude", 12.0, 400.0, 500.0), "Claude");
+        let full = fonts.width("Claude Code ve daha fazlası", 12.0, 400.0);
+        let cut = fonts.fit("Claude Code ve daha fazlası", 12.0, 400.0, full / 2.0);
+        assert!(cut.ends_with('…') && cut.chars().count() < 27);
+        assert!(fonts.width(&cut, 12.0, 400.0) <= full / 2.0 + 0.01);
+        assert_eq!(fonts.fit("abc", 12.0, 400.0, 0.0), "…");
+        // Zero-width marks never widen a text: the glyph cap still ends it.
+        let marks = "\u{301}".repeat(100_000);
+        let out = fonts.fit(&marks, 12.0, 400.0, 100.0);
+        assert!(out.chars().count() <= MAX_GLYPHS + 1);
+        assert!(fonts.width(&marks, 12.0, 400.0) < 1.0e5);
+    }
+    #[test]
+    fn wrap_stops_at_max_lines_and_char_cap() {
+        let mut fonts = Fonts::load().unwrap();
+        let theme = Theme::new(false, &[]);
+        let mut d = Draw::new(&mut fonts, None, 1.0, theme, PanelStyle::preview(theme));
+        let text = "word ".repeat(100_000);
+        let y = d.wrap_max(&text, 0.0, 0.0, 304.0, theme.text, 3);
+        assert_eq!(y, 48.0);
+        let y = d.wrap_max("", 0.0, 0.0, 304.0, theme.text, 3);
+        assert_eq!(y, 0.0);
+        let one = d.wrap_max("short", 0.0, 0.0, 304.0, theme.text, 3);
+        assert_eq!(one, 16.0);
+        // One endless unbroken word is bounded as well.
+        let y = d.wrap_max(&"w".repeat(1_000_000), 0.0, 0.0, 304.0, theme.text, 3);
+        assert_eq!(y, 48.0);
+    }
+    #[test]
+    fn render_run_ignores_bad_input_and_clips_to_the_pixmap() {
+        let mut fonts = Fonts::load().unwrap();
+        let mut pm = Pixmap::new(40, 20).unwrap();
+        let rgb = [255, 255, 255, 255];
+        // Far outside, negative, non-finite and huge: nothing panics, nothing is drawn.
+        fonts.draw(&mut pm, "Hello", (1.0e9, 1.0e9), 12.0, 400.0, rgb);
+        fonts.draw(&mut pm, "Hello", (-1.0e9, -1.0e9), 12.0, 400.0, rgb);
+        fonts.draw(&mut pm, "Hello", (f32::NAN, 0.0), 12.0, 400.0, rgb);
+        fonts.draw(&mut pm, "Hello", (0.0, 0.0), f32::NAN, 400.0, rgb);
+        fonts.draw(&mut pm, &"W".repeat(100_000), (0.0, 0.0), 12.0, 400.0, rgb);
+        fonts.draw(&mut pm, "Hello", (-12.0, 2.0), 12.0, 400.0, rgb);
+        assert_eq!(pm.data().len(), 40 * 20 * 4);
+        // Text drawn partly off the left edge still lands inside.
+        let mut inside = Pixmap::new(40, 20).unwrap();
+        fonts.draw(&mut inside, "Hello", (-6.0, 2.0), 12.0, 400.0, rgb);
+        assert!(inside.data().iter().any(|b| *b != 0));
+    }
+    #[test]
+    fn glyph_cache_is_bounded() {
+        let mut fonts = Fonts::load().unwrap();
+        let face = fonts.face(400.0, 12.0).unwrap();
+        for n in 0..(GLYPH_CACHE_MAX as u32 + 500) {
+            face.glyph(char::from_u32(0x4E00 + n).unwrap());
+        }
+        assert!(face.glyphs.len() <= GLYPH_CACHE_MAX);
+    }
+    #[test]
+    fn icon_and_sheet_survive_odd_sizes() {
+        let mut fonts = Fonts::load().unwrap();
+        let theme = Theme::new(false, &[]);
+        let now: Time = "2026-12-19T20:00:00Z".parse().unwrap();
+        assert!(icon(&mut fonts, &Pool::default(), now, false, 0, theme).is_none());
+        assert!(icon(&mut fonts, &Pool::default(), now, false, 16, theme).is_some());
+        let sheet = icon_sheet(&mut fonts, &five_pools(now), now, theme).unwrap();
+        assert_eq!(sheet.height(), 5 * 48 + 16);
+    }
+    #[test]
+    fn contrast_is_applied_once() {
+        let a = lut(&mut HashMap::new(), 1.8, 1.0, [0, 0, 0, 255]);
+        let b = lut(&mut HashMap::new(), 1.8, 0.0, [0, 0, 0, 255]);
+        assert_eq!((a[0], a[255]), (0, 255));
+        assert!(a[128] >= b[128]);
+        // One application gives about 117 here; applying the contrast twice about 151.
+        assert!((115..=119).contains(&a[128]), "a[128] = {}", a[128]);
+        assert!(a.windows(2).all(|p| p[0] <= p[1]));
+    }
+    #[test]
     fn credit_balance_icon_labels() {
+        assert_eq!(credit_icon_label(f64::NAN), "0");
+        assert!(credit_icon_label(1e300).len() < 12);
         assert_eq!(credit_icon_label(439.0), "439");
         assert_eq!(credit_icon_label(1000.0), "1k");
         assert_eq!(credit_icon_label(12000.0), "12k");

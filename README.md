@@ -18,7 +18,7 @@ Screenshots contain synthetic example data. The panel previews use the solid fal
 
 ## Taskbar widget
 
-The widget appears directly beside the notification area of the primary Windows 11 taskbar. Each selected subscription has a provider-colored dot, a ring showing the lowest valid remaining quota, and a percentage (or a credit balance). Hover for reset times (a Windows 11 style tooltip appears after a short delay), left-click to toggle the details panel, and right-click for the same menu as the tray icon. The widget follows DPI and system theme, and uses rings alone when space is limited.
+The widget appears directly beside the notification area of the primary Windows 11 taskbar. Each selected subscription has a single-colour ring showing the lowest valid remaining quota with the provider's initial letter in the middle, and a percentage (or a credit balance). The ring takes the taskbar text colour; only below 20 % remaining does it turn to the warning colour, and below 10 % to the critical colour. Hover for reset times (a Windows 11 style tooltip appears after a short delay), left-click to toggle the details panel, and right-click for the same menu as the tray icon. The widget follows DPI and system theme, and uses rings alone when space is limited.
 
 ![Kotam taskbar widget (synthetic example data)](docs/taskbar.png)
 

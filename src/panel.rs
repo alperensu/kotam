@@ -833,6 +833,7 @@ pub struct Panel {
     footer: render::Footer,
     hover: Option<render::Button>,
     scroll_hover: bool,
+    pointer_inside: bool,
     tip: Option<Tooltip>,
     /// The system acrylic backdrop is available.
     acrylic: bool,
@@ -911,6 +912,7 @@ impl Panel {
                 footer: render::Footer::default(),
                 hover: None,
                 scroll_hover: false,
+                pointer_inside: false,
                 tip: None,
                 acrylic,
                 // Optimistic: the panel is about to be activated; events correct it.
@@ -970,10 +972,16 @@ impl Panel {
             self.max_scroll > 0.0 && x >= 348.0 && y < self.footer.top
         });
         let card = lp.and_then(|lp| self.card_at(lp));
-        if hover == self.hover && scroll == self.scroll_hover && card == self.hover_card {
+        let inside = lp.is_some();
+        if hover == self.hover
+            && scroll == self.scroll_hover
+            && card == self.hover_card
+            && inside == self.pointer_inside
+        {
             return false;
         }
         self.scroll_hover = scroll;
+        self.pointer_inside = inside;
         self.hover_card = card;
         if hover != self.hover {
             self.tip = None;
@@ -1141,6 +1149,7 @@ impl Panel {
                     acrylic: self.blur(),
                     hover: self.hover,
                     scroll_hover: self.scroll_hover,
+                    pointer_inside: self.pointer_inside,
                     hover_card: self.hover_card,
                     focus: self.focus.filter(|&i| i < s.pools.len()),
                     expanded: self.expanded.as_deref(),

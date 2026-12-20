@@ -18,7 +18,7 @@ Ekran görüntülerindeki ölçümler ve geçmiş örnek verilerdir. Panel öniz
 
 ## Görev çubuğu göstergesi (Taskbar widget)
 
-Gösterge, birincil Windows 11 görev çubuğunda bildirim alanının hemen solunda görünür. Seçili her aboneliğin sağlayıcı renginde noktası, en dar geçerli kotanın kalanını gösteren halkası ve yüzde ya da kredi bakiyesi bulunur. Üzerine gelince kısa bir gecikmeyle Windows 11 tarzı bir ipucu sıfırlanma sürelerini gösterir; sol tık ayrıntı panelini açıp kapatır, sağ tık tepsi menüsünü açar. DPI ve sistem temasına uyum sağlar; yer daraldığında yalnız halkalar görünür.
+Gösterge, birincil Windows 11 görev çubuğunda bildirim alanının hemen solunda görünür. Seçili her aboneliğin, ortasında sağlayıcının baş harfi olan tek renkli bir halkası (en dar geçerli kotanın kalanını gösterir) ve yüzde ya da kredi bakiyesi bulunur. Halka görev çubuğu metin rengindedir; yalnız kalan %20'nin altına inince uyarı, %10'un altına inince kritik rengine döner. Üzerine gelince kısa bir gecikmeyle Windows 11 tarzı bir ipucu sıfırlanma sürelerini gösterir; sol tık ayrıntı panelini açıp kapatır, sağ tık tepsi menüsünü açar. DPI ve sistem temasına uyum sağlar; yer daraldığında yalnız halkalar görünür.
 
 ![Kotam görev çubuğu göstergesi (sahte örnek veri)](docs/taskbar.png)
 

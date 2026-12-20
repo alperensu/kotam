@@ -794,14 +794,16 @@ impl App {
             });
             let size = sys::icon_size(point);
             let initial = !self.attempted;
-            let pix = render::icon(
+            let Some(pix) = render::icon(
                 &mut self.fonts,
                 p,
                 now,
                 initial,
                 size,
                 theme::current().taskbar,
-            );
+            ) else {
+                continue;
+            };
             let rgba = render::icon_rgba(&pix);
             let tip = if key == "kotam" {
                 "Kotam".into()
@@ -1692,6 +1694,7 @@ fn live_png(args: &[std::ffi::OsString]) -> Result<()> {
             .find(|p| p.key == key)
             .unwrap_or(&empty);
         render::icon(&mut fonts, pool, now, false, 32, theme::current().taskbar)
+            .context("Simge oluşturulamadı")?
             .save_png(parent.join(format!("simge-{}-32.png", icon_file_key(&key))))?;
     }
     Ok(())
@@ -1821,7 +1824,9 @@ fn debug(args: &[std::ffi::OsString]) -> Result<bool> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
-        render::icon_sheet(&mut fonts, &snapshot, now, theme).save_png(path)?;
+        render::icon_sheet(&mut fonts, &snapshot, now, theme)
+            .context("Simge sayfası oluşturulamadı")?
+            .save_png(path)?;
     } else {
         std::fs::create_dir_all(&path)?;
         for (index, p) in snapshot.pools.iter().enumerate() {
@@ -1832,6 +1837,7 @@ fn debug(args: &[std::ffi::OsString]) -> Result<bool> {
             };
             for size in [16, 24, 32] {
                 render::icon(&mut fonts, p, now, false, size, theme)
+                    .context("Simge oluşturulamadı")?
                     .save_png(path.join(format!("{key}-{size}.png")))?;
             }
         }

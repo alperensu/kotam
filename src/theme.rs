@@ -41,6 +41,26 @@ pub fn accent_from_palette(bytes: &[u8], light: bool) -> Option<Rgba> {
     Some([rgb[0], rgb[1], rgb[2], 255])
 }
 
+/// Shared remaining-quota thresholds: caution below 20 %, critical below 10 %.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    Normal,
+    Caution,
+    Critical,
+    Unknown,
+}
+impl Level {
+    pub fn of(left: Option<f64>) -> Self {
+        match left {
+            Some(v) if !v.is_finite() => Self::Unknown,
+            Some(v) if v >= 20.0 => Self::Normal,
+            Some(v) if v >= 10.0 => Self::Caution,
+            Some(_) => Self::Critical,
+            None => Self::Unknown,
+        }
+    }
+}
+
 impl Theme {
     pub fn new(light: bool, palette: &[u8]) -> Self {
         if light {
@@ -80,13 +100,18 @@ impl Theme {
         }
     }
 
-    pub fn status(self, left: Option<f64>) -> Rgba {
-        match left {
-            Some(v) if v >= 50.0 => self.accent,
-            Some(v) if v >= 20.0 => self.caution,
-            Some(_) => self.critical,
-            None => self.unknown,
+    /// Fill colour for a remaining percentage; `normal` is used while plenty is left.
+    pub fn status_on(self, left: Option<f64>, normal: Rgba) -> Rgba {
+        match Level::of(left) {
+            Level::Normal => normal,
+            Level::Caution => self.caution,
+            Level::Critical => self.critical,
+            Level::Unknown => self.unknown,
         }
+    }
+
+    pub fn status(self, left: Option<f64>) -> Rgba {
+        self.status_on(left, self.accent)
     }
 }
 
@@ -203,14 +228,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn non_finite_values_are_unknown() {
+        assert_eq!(Level::of(Some(f64::NAN)), Level::Unknown);
+        assert_eq!(Level::of(Some(f64::INFINITY)), Level::Unknown);
+        assert_eq!(Level::of(Some(f64::NEG_INFINITY)), Level::Unknown);
+        assert_eq!(Level::of(Some(0.0)), Level::Critical);
+    }
+    #[test]
     fn theme_tokens_and_thresholds() {
         let dark = Theme::new(false, &[]);
         let light = Theme::new(true, &[]);
         assert_eq!(dark.base, [32, 32, 32, 255]);
         assert_eq!(light.base, [243, 243, 243, 255]);
         assert_eq!(dark.status(Some(50.0)), dark.accent);
-        assert_eq!(light.status(Some(20.0)), light.caution);
-        assert_eq!(dark.status(Some(19.9)), dark.critical);
+        assert_eq!(dark.status(Some(20.0)), dark.accent);
+        assert_eq!(light.status(Some(19.9)), light.caution);
+        assert_eq!(light.status(Some(10.0)), light.caution);
+        assert_eq!(dark.status(Some(9.9)), dark.critical);
+        assert_eq!(dark.status_on(Some(80.0), dark.text), dark.text);
+        assert_eq!(Level::of(Some(0.0)), Level::Critical);
         assert_eq!(light.status(None), light.unknown);
         assert_eq!(dark.accent, [153, 235, 255, 255]);
         assert_eq!(light.accent, [0, 95, 184, 255]);
