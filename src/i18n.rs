@@ -391,9 +391,59 @@ pub fn warning(s: &str) -> String {
     } else if lower == "network unavailable" {
         ("Ağ erişilemiyor", "Network unavailable")
     } else {
-        return s.into();
+        return sanitize_unknown(s);
     };
     current().pair(pair.0, pair.1).into()
+}
+
+/// Longest text an unrecognised provider warning may show.
+const UNKNOWN_WARNING_CHARS: usize = 160;
+
+/// A token that looks like a file path (drive letter, UNC, rooted or home path).
+fn path_like(token: &str) -> bool {
+    let b = token.as_bytes();
+    (token.len() > 1 && token.starts_with(['\\', '/']))
+        || token.starts_with("~/")
+        || token.starts_with("~\\")
+        || (b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && matches!(b[2], b'\\' | b'/'))
+}
+
+/// A token holding a 24+ character run of letters and digits (key, token, hash).
+fn secret_like(token: &str) -> bool {
+    let mut run = 0;
+    token.chars().any(|c| {
+        run = if c.is_ascii_alphanumeric() {
+            run + 1
+        } else {
+            0
+        };
+        run >= 24
+    })
+}
+
+/// Text of a warning that has no translation: paths and token-like strings become
+/// "…" and the result is cut to [`UNKNOWN_WARNING_CHARS`] characters.
+fn sanitize_unknown(s: &str) -> String {
+    let mut out = String::new();
+    let mut in_path = false;
+    for token in s.split_whitespace() {
+        // A path with spaces keeps hiding the following pieces that contain a separator.
+        let hide =
+            path_like(token) || secret_like(token) || (in_path && token.contains(['\\', '/']));
+        in_path = hide && (path_like(token) || in_path);
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(if hide { "…" } else { token });
+    }
+    if out.chars().count() > UNKNOWN_WARNING_CHARS {
+        out = out.chars().take(UNKNOWN_WARNING_CHARS - 1).collect();
+        out.push('…');
+    }
+    out
 }
 pub fn tooltip(pool: &Pool, now: Time, initial: bool) -> String {
     let mut s = crate::model::short_name(&pool.key).to_owned();
@@ -448,6 +498,33 @@ mod tests {
         ] {
             assert!(!t(key).is_empty(), "{key}");
         }
+    }
+    #[test]
+    fn unknown_warnings_are_masked_and_cut() {
+        // Paths and token-like strings never reach the screen.
+        let w = warning("failed to read C:\\Users\\Ali\\secret.json now");
+        assert_eq!(w, "failed to read … now");
+        assert_eq!(warning("open /home/ali/.config/x failed"), "open … failed");
+        assert_eq!(warning("see \\\\server\\share\\f"), "see …");
+        assert_eq!(warning("cannot open ~/.claude/a.json"), "cannot open …");
+        assert_eq!(
+            warning("bad key sk0123456789abcdefghijklmnopqrstuv end"),
+            "bad key … end"
+        );
+        // A path with spaces: the following pieces with separators are hidden too.
+        assert_eq!(
+            warning("in C:\\Users\\Ali Veli\\Doc\\a.txt oops"),
+            "in … … oops"
+        );
+        // Ordinary text, short identifiers and known warnings are unchanged.
+        assert_eq!(warning("plain unknown text 42%"), "plain unknown text 42%");
+        assert_eq!(warning("n/a for this plan"), "n/a for this plan");
+        // Long unknown text is cut to 160 characters with an ellipsis.
+        let long = "word ".repeat(100);
+        let cut = warning(&long);
+        assert_eq!(cut.chars().count(), UNKNOWN_WARNING_CHARS);
+        assert!(cut.ends_with('…'));
+        assert_eq!(warning("a".repeat(200).as_str()), "…");
     }
     #[test]
     fn language_and_formats() {

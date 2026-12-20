@@ -58,7 +58,28 @@ pub fn dequeued(code: usize) {
         QUEUED[slot].store(false, std::sync::atomic::Ordering::Release);
     }
 }
+thread_local! {
+    /// Pointer move/leave: one marker waits in the channel, the newest value wins.
+    static POINTER: std::cell::RefCell<crate::coalesce::Slots<1>> =
+        const { std::cell::RefCell::new(crate::coalesce::Slots::new()) };
+}
+/// The newest pointer event when a MOVE/LEAVE marker is handled; other events pass through.
+pub fn latest(code: usize, value: isize) -> (usize, isize) {
+    if matches!(code, MOVE | LEAVE) {
+        POINTER.with(|p| p.borrow_mut().take(0))
+    } else {
+        (code, value)
+    }
+}
 fn post(code: usize, value: isize) {
+    if matches!(code, MOVE | LEAVE) {
+        if POINTER.with(|p| p.borrow_mut().push(0, code, value, false))
+            && !crate::window_event(crate::Event::Shell(code, value))
+        {
+            POINTER.with(|p| p.borrow_mut().cancel(0));
+        }
+        return;
+    }
     if claim(&QUEUED, code) && !crate::window_event(crate::Event::Shell(code, value)) {
         dequeued(code);
     }

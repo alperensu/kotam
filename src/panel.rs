@@ -7,7 +7,7 @@ use crate::{
 };
 use anyhow::{Result, anyhow};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     mem::size_of,
     time::{Duration, Instant},
 };
@@ -21,9 +21,13 @@ use windows::{
             Controls::MARGINS,
             HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
             Input::KeyboardAndMouse::{
-                GetAsyncKeyState, GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-                VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_RETURN,
-                VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_XBUTTON1, VK_XBUTTON2,
+                GetAsyncKeyState, GetKeyState, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
+                TrackMouseEvent, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LBUTTON, VK_MBUTTON,
+                VK_RBUTTON, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_XBUTTON1, VK_XBUTTON2,
+            },
+            Shell::{
+                ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETSTATE, ABM_GETTASKBARPOS,
+                ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage,
             },
             WindowsAndMessaging::*,
         },
@@ -251,8 +255,37 @@ fn set_poll_timer(hwnd: HWND, run: bool) -> bool {
     }
 }
 
+thread_local! {
+    /// High-rate events wait in the channel as one marker per kind; the newest value wins.
+    static PENDING: RefCell<crate::coalesce::Slots<4>> =
+        const { RefCell::new(crate::coalesce::Slots::new()) };
+}
+/// Slot of the events that are coalesced: pointer (move/leave), wheel, expand tick, activation.
+fn slot(code: usize) -> Option<usize> {
+    match code {
+        HOVER | UNHOVER => Some(0),
+        SCROLL => Some(1),
+        EXPAND => Some(2),
+        ACTIVATION => Some(3),
+        _ => None,
+    }
+}
+/// The newest event of its kind when a marker is handled; other events pass through.
+pub fn latest(code: usize, value: isize) -> (usize, isize) {
+    slot(code).map_or((code, value), |slot| {
+        PENDING.with(|p| p.borrow_mut().take(slot))
+    })
+}
 fn post(code: usize, value: isize) {
-    crate::window_event(crate::Event::Panel(code, value));
+    let Some(slot) = slot(code) else {
+        crate::window_event(crate::Event::Panel(code, value));
+        return;
+    };
+    if PENDING.with(|p| p.borrow_mut().push(slot, code, value, code == SCROLL))
+        && !crate::window_event(crate::Event::Panel(code, value))
+    {
+        PENDING.with(|p| p.borrow_mut().cancel(slot));
+    }
 }
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
@@ -284,6 +317,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             if unsafe { GetForegroundWindow() } == hwnd {
                 mark_seen_foreground(hwnd);
                 let _ = set_poll_timer(hwnd, false);
+            }
+            // Returning 0 skips DefWindowProc, which would hand the focus over; the
+            // keyboard (Tab, arrows, Enter, Esc) needs it.
+            unsafe {
+                let _ = SetFocus(Some(hwnd));
             }
             // The background (acrylic vs. solid) follows the real foreground state.
             post(ACTIVATION, hwnd.0 as isize);
@@ -460,28 +498,38 @@ impl Surface {
     pub(crate) fn copy(&mut self, image: &Pixmap) {
         self.copy_faded(image, 255, None);
     }
+    /// Copies `image` into the top-left corner; the surface may be larger than the
+    /// image (it only grows), so rows are copied with the surface's own stride.
     fn copy_faded(&mut self, image: &Pixmap, alpha: u8, base: Option<theme::Rgba>) {
+        let (iw, ih) = (image.width() as usize, image.height() as usize);
+        if iw > self.w as usize || ih > self.h as usize {
+            return;
+        }
         // GDI can read the selected DIB asynchronously; flush before changing its bits.
         unsafe {
             let _ = GdiFlush();
         }
 
         let dst = unsafe { std::slice::from_raw_parts_mut(self.bits, self.len) };
-        for (d, s) in dst
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(image.data().as_chunks::<4>().0)
-        {
-            let src = [s[2], s[1], s[0], s[3]];
-            if alpha == 255 {
-                d.copy_from_slice(&src);
-            } else {
-                let background = base.map_or([0; 4], |c| [c[2], c[1], c[0], c[3]]);
-                for k in 0..4 {
-                    d[k] = ((u16::from(src[k]) * u16::from(alpha)
-                        + u16::from(background[k]) * u16::from(255 - alpha))
-                        / 255) as u8;
+        let stride = self.w as usize * 4;
+        let background = base.map_or([0; 4], |c| [c[2], c[1], c[0], c[3]]);
+        for (row, src_row) in image.data().chunks_exact(iw * 4).enumerate() {
+            let dst_row = &mut dst[row * stride..row * stride + iw * 4];
+            for (d, s) in dst_row
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src_row.as_chunks::<4>().0)
+            {
+                let src = [s[2], s[1], s[0], s[3]];
+                if alpha == 255 {
+                    d.copy_from_slice(&src);
+                } else {
+                    for k in 0..4 {
+                        d[k] = ((u16::from(src[k]) * u16::from(alpha)
+                            + u16::from(background[k]) * u16::from(255 - alpha))
+                            / 255) as u8;
+                    }
                 }
             }
         }
@@ -653,9 +701,71 @@ fn card_key(vk: u16, shift: bool, current: Option<usize>, count: usize) -> CardK
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Edge {
+    Left,
+    Top,
+    Right,
+    Bottom,
+}
+
+/// An auto-hidden taskbar leaves no trace in the work area: its edge and the
+/// thickness it has when shown (physical pixels).
+type HiddenBar = (Edge, i32);
+
+fn same_rect(a: RECT, b: RECT) -> bool {
+    (a.left, a.top, a.right, a.bottom) == (b.left, b.top, b.right, b.bottom)
+}
+
+/// Windows 11 taskbar thickness at 100 % scale (logical pixels).
+const TASKBAR_THICKNESS: f32 = 48.0;
+
+/// The auto-hidden taskbar of `monitor`, if there is one. Asks the shell, so it is
+/// called once when the panel opens, and only when the work area is the whole monitor.
+fn hidden_taskbar(
+    monitor: windows::Win32::Graphics::Gdi::HMONITOR,
+    scale: f32,
+) -> Option<HiddenBar> {
+    unsafe {
+        let mut data = APPBARDATA {
+            cbSize: size_of::<APPBARDATA>() as u32,
+            ..Default::default()
+        };
+        if SHAppBarMessage(ABM_GETSTATE, &mut data) as u32 & ABS_AUTOHIDE == 0 {
+            return None;
+        }
+        if SHAppBarMessage(ABM_GETTASKBARPOS, &mut data) == 0
+            || MonitorFromRect(&data.rc, MONITOR_DEFAULTTONEAREST) != monitor
+        {
+            return None;
+        }
+        let edge = match data.uEdge {
+            ABE_LEFT => Edge::Left,
+            ABE_TOP => Edge::Top,
+            ABE_RIGHT => Edge::Right,
+            ABE_BOTTOM => Edge::Bottom,
+            _ => return None,
+        };
+        Some((edge, (TASKBAR_THICKNESS * scale).round() as i32))
+    }
+}
+
 /// Top-left of the panel: against the right edge of the work area, 12 px above
-/// the taskbar (or below a top taskbar, beside a left one).
-fn place(work: RECT, monitor: RECT, w: i32, h: i32, gap: i32) -> POINT {
+/// the taskbar (or below a top taskbar, beside a left one). With an auto-hidden
+/// taskbar (`hidden`) the work area equals the monitor, so the bar's thickness is
+/// kept free on its edge.
+fn place(work: RECT, monitor: RECT, hidden: Option<HiddenBar>, w: i32, h: i32, gap: i32) -> POINT {
+    let mut work = work;
+    if let Some((edge, thickness)) = hidden
+        && same_rect(work, monitor)
+    {
+        match edge {
+            Edge::Left => work.left += thickness,
+            Edge::Top => work.top += thickness,
+            Edge::Right => work.right -= thickness,
+            Edge::Bottom => work.bottom -= thickness,
+        }
+    }
     let right = work.right - w - gap;
     let bottom = work.bottom - h - gap;
     let (x, y) = if work.left > monitor.left {
@@ -671,6 +781,51 @@ fn place(work: RECT, monitor: RECT, w: i32, h: i32, gap: i32) -> POINT {
         x: x.clamp(work.left, (work.right - w).max(work.left)),
         y: y.clamp(work.top, (work.bottom - h).max(work.top)),
     }
+}
+
+/// Cards in transition: pool key, reveal level where the transition started and where it ends.
+type Reveals = Vec<(String, f32, f32)>;
+
+fn reveal_levels(reveals: &Reveals, eased: f32) -> Vec<(String, f32)> {
+    reveals
+        .iter()
+        .map(|(key, from, to)| (key.clone(), from + (to - from) * eased.clamp(0.0, 1.0)))
+        .collect()
+}
+
+/// Starts a new transition at the current levels (`eased` is the progress of the
+/// running one), so a click during a transition continues from where the cards
+/// are instead of jumping. `new` is the card to open, `old` the one that was open.
+fn retarget(reveals: &Reveals, eased: f32, old: Option<&str>, new: Option<&str>) -> Reveals {
+    let mut levels = reveal_levels(reveals, eased);
+    for (key, level) in [(old, 1.0), (new, 0.0)] {
+        if let Some(key) = key
+            && !levels.iter().any(|(k, _)| k == key)
+        {
+            levels.push((key.to_owned(), level));
+        }
+    }
+    levels
+        .into_iter()
+        .map(|(key, level)| {
+            let to = f32::from(u8::from(new == Some(key.as_str())));
+            (key, level, to)
+        })
+        .filter(|(_, from, to)| from != to)
+        .collect()
+}
+
+/// Scroll offset that shows the card spanning `top..bottom` inside a view of height
+/// `view` (12 px margin), its top first when it is taller than the view.
+fn scroll_to_show(top: f32, bottom: f32, view: f32, scroll: f32) -> f32 {
+    let mut scroll = scroll;
+    if bottom + 12.0 > scroll + view {
+        scroll = (bottom + 12.0 - view).min(top - 12.0);
+    }
+    if top - 12.0 < scroll {
+        scroll = top - 12.0;
+    }
+    scroll.max(0.0)
 }
 
 pub struct Panel {
@@ -697,16 +852,21 @@ pub struct Panel {
     /// Card extents (top, bottom) of the last frame, unscrolled logical pixels.
     cards: Vec<(f32, f32)>,
     expanded: Option<String>,
-    collapsing: Option<String>,
+    /// Cards whose detail is opening or closing (empty when settled).
+    reveals: Reveals,
     reveal_start: Option<Instant>,
+    /// Once the transition ended, the expanded card is scrolled into view.
+    reveal_scroll: bool,
+    /// Auto-hidden taskbar of the panel's monitor, read when the panel opened.
+    hidden_bar: Option<HiddenBar>,
     hover_card: Option<usize>,
     focus: Option<usize>,
 }
 impl Panel {
-    pub fn open() -> Result<Self> {
+    /// Opens the panel on the monitor of `anchor` (the clicked taskbar widget or tray icon).
+    pub fn open(anchor: POINT) -> Result<Self> {
         unsafe {
-            // The panel lives on the primary monitor, like the taskbar widget.
-            let monitor = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
+            let monitor = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
             let mut info = MONITORINFO {
                 cbSize: size_of::<MONITORINFO>() as u32,
                 ..Default::default()
@@ -716,6 +876,12 @@ impl Panel {
             }
             let (mut dx, mut dy) = (96, 96);
             let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+            let scale = dx.max(96) as f32 / 96.0;
+            let hidden_bar = if same_rect(info.rcWork, info.rcMonitor) {
+                hidden_taskbar(monitor, scale)
+            } else {
+                None
+            };
             let instance = GetModuleHandleW(None)?;
             let hwnd = CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
@@ -744,7 +910,7 @@ impl Panel {
                 hwnd,
                 work: info.rcWork,
                 monitor: info.rcMonitor,
-                scale: dx.max(96) as f32 / 96.0,
+                scale,
                 surface: None,
                 image: None,
                 pos: POINT::default(),
@@ -762,8 +928,10 @@ impl Panel {
                 baseline_foreground: 0,
                 cards: Vec::new(),
                 expanded: None,
-                collapsing: None,
+                reveals: Vec::new(),
                 reveal_start: None,
+                reveal_scroll: false,
+                hidden_bar,
                 hover_card: None,
                 focus: None,
             })
@@ -896,14 +1064,29 @@ impl Panel {
         self.scroll = self.scroll.clamp(0.0, self.max_scroll);
     }
     fn toggle_card(&mut self, key: String) {
-        let open = self.expanded.take();
-        if open.as_deref() != Some(key.as_str()) {
-            self.expanded = Some(key);
-        }
-        self.collapsing = open;
+        let eased = self.reveal_progress();
+        let old = self.expanded.take();
+        let new = (old.as_deref() != Some(key.as_str())).then_some(key);
+        self.reveals = retarget(&self.reveals, eased, old.as_deref(), new.as_deref());
+        self.expanded = new;
         self.reveal_start = Some(Instant::now());
+        self.reveal_scroll = true;
+        // Without a timer there is no animation: show the final state at once.
+        if unsafe { SetTimer(Some(self.hwnd), EXPAND_TIMER, 16, None) } == 0 {
+            self.finish_reveal();
+        }
+    }
+    /// Eased progress of the running expand/collapse transition (1 when none runs).
+    fn reveal_progress(&self) -> f32 {
+        self.reveal_start.map_or(1.0, |t| {
+            easing(t.elapsed().as_secs_f32() * 1000.0 / render::REVEAL_MS)
+        })
+    }
+    fn finish_reveal(&mut self) {
+        self.reveal_start = None;
+        self.reveals.clear();
         unsafe {
-            let _ = SetTimer(Some(self.hwnd), EXPAND_TIMER, 16, None);
+            let _ = KillTimer(Some(self.hwnd), EXPAND_TIMER);
         }
     }
     /// Advances the expand/collapse transition; true while it is still running.
@@ -912,11 +1095,7 @@ impl Panel {
             .reveal_start
             .is_some_and(|t| t.elapsed().as_secs_f32() * 1000.0 >= render::REVEAL_MS)
         {
-            self.reveal_start = None;
-            self.collapsing = None;
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), EXPAND_TIMER);
-            }
+            self.finish_reveal();
         }
         self.reveal_start.is_some()
     }
@@ -936,6 +1115,7 @@ impl Panel {
         place(
             self.work,
             self.monitor,
+            self.hidden_bar,
             w,
             h,
             (12.0 * self.scale).round() as i32,
@@ -949,49 +1129,103 @@ impl Panel {
         busy: bool,
     ) -> Result<()> {
         let height = (self.work.bottom - self.work.top) as f32 * 0.70 / self.scale;
-        let progress = self.reveal_start.map_or(1.0, |t| {
-            easing(t.elapsed().as_secs_f32() * 1000.0 / render::REVEAL_MS)
-        });
-        let frame = render::panel(
-            fonts,
-            s,
-            history,
-            chrono::Utc::now(),
-            self.scale,
-            height,
-            self.scroll,
-            busy,
-            render::PanelStyle {
-                theme: theme::current().apps,
-                acrylic: self.blur(),
-                hover: self.hover,
-                scroll_hover: self.scroll_hover,
-                hover_card: self.hover_card,
-                focus: self.focus.filter(|&i| i < s.pools.len()),
-                expanded: self.expanded.as_deref(),
-                closing: self.collapsing.as_deref(),
-                progress,
-            },
-        )?;
-        self.max_scroll = frame.max_scroll;
-        self.scroll = self.scroll.min(self.max_scroll);
-        self.footer = frame.footer;
-        self.cards = frame.cards;
+        // A second pass is needed when the first one moved the scroll offset or
+        // changed which card is under the pointer.
+        let mut frame = None;
+        for pass in 0..3 {
+            let levels = reveal_levels(&self.reveals, self.reveal_progress());
+            let levels: Vec<(&str, f32)> = levels.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+            let mut next = render::panel(
+                fonts,
+                s,
+                history,
+                chrono::Utc::now(),
+                self.scale,
+                height,
+                self.scroll,
+                busy,
+                render::PanelStyle {
+                    theme: theme::current().apps,
+                    acrylic: self.blur(),
+                    hover: self.hover,
+                    scroll_hover: self.scroll_hover,
+                    hover_card: self.hover_card,
+                    focus: self.focus.filter(|&i| i < s.pools.len()),
+                    expanded: self.expanded.as_deref(),
+                    reveals: &levels,
+                },
+            )?;
+            self.max_scroll = next.max_scroll;
+            self.scroll = self.scroll.min(self.max_scroll);
+            self.footer = next.footer;
+            self.cards = std::mem::take(&mut next.cards);
+            let mut again = self.show_expanded_card(s);
+            // The cards moved or scrolled: the highlight follows the real pointer.
+            if let Some(card) = self.card_under_cursor()
+                && card != self.hover_card
+            {
+                self.hover_card = card;
+                again = true;
+            }
+            frame = Some(next);
+            if !again || pass == 2 {
+                break;
+            }
+        }
+        let Some(frame) = frame else { return Ok(()) };
         let (w, h) = (frame.image.width(), frame.image.height());
         self.pos = self.position(w as i32, h as i32);
-        if self.surface.as_ref().is_none_or(|s| s.w != w || s.h != h) {
-            let surface = Surface::new(w, h)?;
+        // The surface only grows; `present` blits the used part.
+        if self.surface.as_ref().is_none_or(|s| s.w < w || s.h < h) {
+            let (sw, sh) = self
+                .surface
+                .as_ref()
+                .map_or((w, h), |s| (s.w.max(w), s.h.max(h)));
+            self.surface = Some(Surface::new(sw, sh)?);
+        }
+        if let Some(surface) = &self.surface {
             let target = PaintTarget {
                 dc: surface.dc,
                 width: w,
                 height: h,
             };
             change_window_state(self.hwnd, |state| state.paint = Some(target));
-            self.surface = Some(surface);
         }
         self.image = Some(frame.image);
         self.present()?;
         Ok(())
+    }
+    /// After a transition ended, scrolls the expanded card into view; true when the offset moved.
+    fn show_expanded_card(&mut self, s: &Snapshot) -> bool {
+        if self.reveal_start.is_some() || !std::mem::take(&mut self.reveal_scroll) {
+            return false;
+        }
+        let Some((top, bottom)) = self
+            .expanded
+            .as_deref()
+            .and_then(|key| s.pools.iter().position(|p| p.key == key))
+            .and_then(|i| self.cards.get(i).copied())
+        else {
+            return false;
+        };
+        let scroll = scroll_to_show(top, bottom, self.footer.top, self.scroll).min(self.max_scroll);
+        let moved = (scroll - self.scroll).abs() > 0.01;
+        self.scroll = scroll;
+        moved
+    }
+    /// The card under the real pointer: `None` while the pointer is outside the panel.
+    fn card_under_cursor(&self) -> Option<Option<usize>> {
+        let mut point = POINT::default();
+        let mut bounds = RECT::default();
+        unsafe {
+            GetCursorPos(&mut point).ok()?;
+            GetWindowRect(self.hwnd, &mut bounds).ok()?;
+            if !PtInRect(&bounds, point).as_bool() {
+                return None;
+            }
+        }
+        let (x, y) = (point.x - bounds.left, point.y - bounds.top);
+        Some(self.card_at((((y & 0xffff) as isize) << 16) | (x & 0xffff) as isize))
     }
     pub fn show(&mut self) -> Result<bool> {
         let now = Instant::now();
@@ -1147,14 +1381,15 @@ impl Panel {
         };
         surface.copy_faded(image, (progress * 255.0).round() as u8, base);
         unsafe {
+            // NOCOPYBITS: the old client bits are not moved into the new rectangle.
             SetWindowPos(
                 self.hwnd,
                 None,
                 self.pos.x,
                 self.pos.y + shift,
-                surface.w as i32,
-                surface.h as i32,
-                SWP_NOACTIVATE | SWP_NOZORDER,
+                image.width() as i32,
+                image.height() as i32,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS,
             )?;
             let _ = InvalidateRect(Some(self.hwnd), None, false);
             let _ = UpdateWindow(self.hwnd);
@@ -1332,10 +1567,10 @@ mod tests {
     fn panel_hugs_the_right_edge_above_a_bottom_taskbar() {
         let monitor = rect(0, 0, 1920, 1080);
         let work = rect(0, 0, 1920, 1032);
-        let p = place(work, monitor, 360, 500, 12);
+        let p = place(work, monitor, None, 360, 500, 12);
         assert_eq!((p.x, p.y), (1920 - 360 - 12, 1032 - 500 - 12));
         // No taskbar edge (auto-hide): still bottom right of the work area.
-        let p = place(monitor, monitor, 360, 500, 12);
+        let p = place(monitor, monitor, None, 360, 500, 12);
         assert_eq!((p.x, p.y), (1548, 1080 - 500 - 12));
     }
 
@@ -1343,13 +1578,13 @@ mod tests {
     fn panel_follows_the_taskbar_edge() {
         let monitor = rect(0, 0, 1920, 1080);
         // Top taskbar: below it, still right aligned.
-        let top = place(rect(0, 48, 1920, 1080), monitor, 360, 400, 12);
+        let top = place(rect(0, 48, 1920, 1080), monitor, None, 360, 400, 12);
         assert_eq!((top.x, top.y), (1548, 60));
         // Left taskbar: next to it at the bottom.
-        let left = place(rect(64, 0, 1920, 1080), monitor, 360, 400, 12);
+        let left = place(rect(64, 0, 1920, 1080), monitor, None, 360, 400, 12);
         assert_eq!((left.x, left.y), (76, 1080 - 400 - 12));
         // Right taskbar: against it, bottom aligned.
-        let right = place(rect(0, 0, 1856, 1080), monitor, 360, 400, 12);
+        let right = place(rect(0, 0, 1856, 1080), monitor, None, 360, 400, 12);
         assert_eq!((right.x, right.y), (1856 - 360 - 12, 1080 - 400 - 12));
     }
 
@@ -1358,15 +1593,94 @@ mod tests {
         // 2560x1440 at 150%: 3840x2160 physical, 96 px taskbar, 18 px gap, 540 px wide.
         let monitor = rect(0, 0, 3840, 2160);
         let work = rect(0, 0, 3840, 2064);
-        let p = place(work, monitor, 540, 760, 18);
+        let p = place(work, monitor, None, 540, 760, 18);
         assert_eq!((p.x, p.y), (3840 - 540 - 18, 2064 - 760 - 18));
         // Taller than the work area: pinned to its top edge, never off screen.
-        let tall = place(work, monitor, 540, 5000, 18);
+        let tall = place(work, monitor, None, 540, 5000, 18);
         assert_eq!(tall.y, 0);
         // A second monitor to the left keeps its own coordinates.
         let monitor = rect(-1920, 0, 0, 1080);
-        let p = place(rect(-1920, 0, 0, 1032), monitor, 360, 400, 12);
+        let p = place(rect(-1920, 0, 0, 1032), monitor, None, 360, 400, 12);
         assert_eq!((p.x, p.y), (-360 - 12, 1032 - 400 - 12));
+    }
+
+    #[test]
+    fn panel_opens_on_the_monitor_it_was_asked_for() {
+        // Primary 1920x1080 with a second monitor to the right, one above, one to the left.
+        let right = rect(1920, 0, 3840, 1080);
+        let p = place(rect(1920, 0, 3840, 1032), right, None, 360, 400, 12);
+        assert_eq!((p.x, p.y), (3840 - 360 - 12, 1032 - 400 - 12));
+        let above = rect(0, -1080, 1920, 0);
+        let p = place(rect(0, -1080, 1920, -48), above, None, 360, 400, 12);
+        assert_eq!((p.x, p.y), (1548, -48 - 400 - 12));
+        // A taskbar on the second monitor's left edge: beside it, inside that monitor.
+        let p = place(rect(1984, 0, 3840, 1080), right, None, 360, 400, 12);
+        assert_eq!((p.x, p.y), (1984 + 12, 1080 - 400 - 12));
+        // Whatever the size, the panel never leaves the chosen monitor's work area.
+        let p = place(rect(1920, 0, 3840, 1032), right, None, 360, 5000, 12);
+        assert_eq!((p.x >= 1920, p.x + 360 <= 3840, p.y), (true, true, 0));
+    }
+
+    #[test]
+    fn auto_hidden_taskbar_keeps_its_edge_free() {
+        let monitor = rect(0, 0, 1920, 1080);
+        // Hidden bottom bar: the panel stays clear of the bar that slides in.
+        let p = place(monitor, monitor, Some((Edge::Bottom, 48)), 360, 400, 12);
+        assert_eq!((p.x, p.y), (1548, 1080 - 48 - 400 - 12));
+        // Hidden top bar: below it, hidden left bar: beside it.
+        let p = place(monitor, monitor, Some((Edge::Top, 48)), 360, 400, 12);
+        assert_eq!((p.x, p.y), (1548, 48 + 12));
+        let p = place(monitor, monitor, Some((Edge::Left, 64)), 360, 400, 12);
+        assert_eq!((p.x, p.y), (64 + 12, 1080 - 400 - 12));
+        let p = place(monitor, monitor, Some((Edge::Right, 64)), 360, 400, 12);
+        assert_eq!((p.x, p.y), (1920 - 64 - 360 - 12, 1080 - 400 - 12));
+        // A visible taskbar already shrank the work area: the hint is ignored.
+        let work = rect(0, 0, 1920, 1032);
+        let p = place(work, monitor, Some((Edge::Bottom, 48)), 360, 400, 12);
+        assert_eq!((p.x, p.y), (1548, 1032 - 400 - 12));
+    }
+
+    #[test]
+    fn second_click_reverses_from_the_current_level() {
+        let at = |r: &Reveals, t: f32, key: &str| {
+            reveal_levels(r, t)
+                .into_iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v)
+        };
+        // Open A from rest: A rises 0 -> 1.
+        let open = retarget(&Vec::new(), 1.0, None, Some("a"));
+        assert_eq!(at(&open, 0.0, "a"), Some(0.0));
+        assert_eq!(at(&open, 1.0, "a"), Some(1.0));
+        // Click A again half way (level 0.5): it falls from 0.5, no jump to 1.
+        let back = retarget(&open, 0.5, Some("a"), None);
+        assert_eq!(at(&back, 0.0, "a"), Some(0.5));
+        assert_eq!(at(&back, 1.0, "a"), Some(0.0));
+        // Click B while A is half open and C is half closed: nobody jumps.
+        let mut state = open.clone();
+        state.push(("c".into(), 1.0, 0.0));
+        let next = retarget(&state, 0.5, Some("a"), Some("b"));
+        assert_eq!(at(&next, 0.0, "a"), Some(0.5));
+        assert_eq!(at(&next, 0.0, "c"), Some(0.5));
+        assert_eq!(at(&next, 0.0, "b"), Some(0.0));
+        assert_eq!(at(&next, 1.0, "b"), Some(1.0));
+        assert_eq!(at(&next, 1.0, "a"), Some(0.0));
+        assert_eq!(at(&next, 1.0, "c"), Some(0.0));
+        // A settled open card closes from fully open.
+        let settled = retarget(&Vec::new(), 1.0, Some("a"), Some("b"));
+        assert_eq!(at(&settled, 0.0, "a"), Some(1.0));
+    }
+
+    #[test]
+    fn expanded_card_is_scrolled_into_view() {
+        // View 300 high, card 250..420: scroll so its bottom (+12) is visible.
+        assert_eq!(scroll_to_show(250.0, 420.0, 300.0, 0.0), 132.0);
+        // Already visible: unchanged.
+        assert_eq!(scroll_to_show(250.0, 420.0, 300.0, 200.0), 200.0);
+        // Taller than the view: its top comes first.
+        assert_eq!(scroll_to_show(100.0, 600.0, 300.0, 0.0), 88.0);
+        // Above the view: scroll up to it.
+        assert_eq!(scroll_to_show(10.0, 100.0, 300.0, 200.0), 0.0);
     }
 
     #[test]

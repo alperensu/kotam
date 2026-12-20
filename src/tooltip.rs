@@ -7,12 +7,16 @@ use crate::{
     theme::{Rgba, Theme},
 };
 use anyhow::{Result, anyhow};
+use std::cell::RefCell;
 use tiny_skia::{Pixmap, Stroke, Transform};
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::{
-            Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL, DwmSetWindowAttribute},
+            Dwm::{
+                DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL,
+                DwmSetWindowAttribute,
+            },
             Gdi::{
                 BeginPaint, BitBlt, EndPaint, GetMonitorInfoW, HDC, MONITOR_DEFAULTTONEAREST,
                 MONITORINFO, MonitorFromRect, PAINTSTRUCT, SRCCOPY,
@@ -35,10 +39,26 @@ const MAX_TEXT_WIDTH: f32 = 280.0;
 const CLASS: PCWSTR = w!("KotamTooltip");
 const SHOW_TIMER: usize = 1;
 
+#[derive(Clone, Copy)]
 struct Paint {
+    hwnd: HWND,
     dc: HDC,
     width: i32,
     height: i32,
+}
+
+thread_local! {
+    // Window state lives on the UI thread, keyed by window handle; nothing is
+    // stored in the window itself, so no other process can point it elsewhere.
+    static PAINTS: RefCell<Vec<Paint>> = const { RefCell::new(Vec::new()) };
+}
+
+fn paint_of(hwnd: HWND) -> Option<Paint> {
+    PAINTS.with(|p| p.borrow().iter().find(|p| p.hwnd == hwnd).copied())
+}
+
+fn forget(hwnd: HWND) {
+    PAINTS.with(|p| p.borrow_mut().retain(|p| p.hwnd != hwnd));
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -46,8 +66,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_PAINT => unsafe {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(hwnd, &mut ps);
-            let paint = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Paint;
-            if let Some(paint) = paint.as_ref() {
+            if let Some(paint) = paint_of(hwnd) {
                 let _ = BitBlt(
                     dc,
                     0,
@@ -64,6 +83,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             LRESULT(0)
         },
         WM_ERASEBKGND => LRESULT(1),
+        // Only `Tooltip::drop` closes the window.
+        WM_CLOSE => LRESULT(0),
+        WM_NCDESTROY => {
+            forget(hwnd);
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         // HTTRANSPARENT is -1: the mouse passes through to the window below.
         WM_NCHITTEST => LRESULT(-1),
@@ -140,8 +165,9 @@ pub fn lines(fonts: &mut Fonts, text: &str, max: f32) -> Vec<String> {
     out
 }
 
-/// The tooltip bitmap in physical pixels. `rounded` paints the 4 px corners
-/// (previews); the live window is a plain rectangle that DWM rounds itself.
+/// The tooltip bitmap in physical pixels. `rounded` paints the 4 px corners and the
+/// 1 px `card-stroke` border (previews); the live window is a plain rectangle that
+/// DWM rounds and outlines itself.
 pub fn image(
     fonts: &mut Fonts,
     text: &str,
@@ -172,7 +198,10 @@ pub fn image(
             None,
         );
     }
-    if let Some(path) = render::rounded_path(0.5, 0.5, pw - 1.0, ph - 1.0, (radius - 0.5).max(0.0))
+    // The live window leaves its border to DWM (see `border_color`); previews have none.
+    if rounded
+        && let Some(path) =
+            render::rounded_path(0.5, 0.5, pw - 1.0, ph - 1.0, (radius - 0.5).max(0.0))
     {
         pm.stroke_path(
             &path,
@@ -198,6 +227,15 @@ pub fn image(
     Some(pm)
 }
 
+/// DWM border colour (`0x00BBGGRR`): the `card-stroke` token composited over the tooltip fill.
+pub fn border_color(light: bool) -> u32 {
+    let stroke = Theme::new(light, &[]).stroke;
+    let base = if light { LIGHT } else { DARK };
+    let a = u32::from(stroke[3]);
+    let mix = |i: usize| (u32::from(stroke[i]) * a + u32::from(base[i]) * (255 - a) + 127) / 255;
+    mix(0) | (mix(1) << 8) | (mix(2) << 16)
+}
+
 /// Top-left of a tooltip of `size` centered above `target` (`gap` pixels between
 /// them), below it when there is no room above, kept inside `work`.
 pub fn place(target: RECT, size: (i32, i32), gap: i32, work: RECT) -> POINT {
@@ -216,8 +254,6 @@ pub fn place(target: RECT, size: (i32, i32), gap: i32, work: RECT) -> POINT {
 
 pub struct Tooltip {
     hwnd: HWND,
-    // The window procedure reads these through GWLP_USERDATA.
-    _paint: Box<Paint>,
     _surface: Surface,
 }
 
@@ -248,11 +284,6 @@ impl Tooltip {
             }
         };
         let at = place(target, (w as i32, h as i32), gap, work);
-        let paint = Box::new(Paint {
-            dc: surface.dc(),
-            width: w as i32,
-            height: h as i32,
-        });
         unsafe {
             let hwnd = CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT,
@@ -268,7 +299,13 @@ impl Tooltip {
                 Some(GetModuleHandleW(None)?.into()),
                 None,
             )?;
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, &*paint as *const Paint as isize);
+            let paint = Paint {
+                hwnd,
+                dc: surface.dc(),
+                width: w as i32,
+                height: h as i32,
+            };
+            PAINTS.with(|p| p.borrow_mut().push(paint));
             let corner = DWMWCP_ROUNDSMALL;
             let _ = DwmSetWindowAttribute(
                 hwnd,
@@ -276,9 +313,16 @@ impl Tooltip {
                 std::ptr::from_ref(&corner).cast(),
                 size_of_val(&corner) as u32,
             );
+            // Unsupported on older Windows 11 builds: the default border stays.
+            let border = COLORREF(border_color(light));
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                std::ptr::from_ref(&border).cast(),
+                size_of_val(&border) as u32,
+            );
             let tip = Self {
                 hwnd,
-                _paint: paint,
                 _surface: surface,
             };
             if SetTimer(Some(hwnd), SHOW_TIMER, DELAY_MS, None) == 0 {
@@ -292,9 +336,12 @@ impl Tooltip {
 impl Drop for Tooltip {
     fn drop(&mut self) {
         unsafe {
-            let _ = KillTimer(Some(self.hwnd), SHOW_TIMER);
-            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
-            let _ = DestroyWindow(self.hwnd);
+            // Another process may have destroyed the window already.
+            if IsWindow(Some(self.hwnd)).as_bool() {
+                let _ = KillTimer(Some(self.hwnd), SHOW_TIMER);
+                let _ = DestroyWindow(self.hwnd);
+            }
+            forget(self.hwnd);
         }
     }
 }
@@ -358,6 +405,32 @@ mod tests {
             assert_eq!(big.height(), 42);
         }
         assert!(image(&mut fonts, "", 1.0, false, false).is_none());
+    }
+
+    #[test]
+    fn border_color_is_the_stroke_token_over_the_fill() {
+        // Dark: black at 26/255 over #2C2C2C; light: black at 15/255 over #F9F9F9.
+        let channel = |c: u32, shift: u32| (c >> shift) & 0xff;
+        for (light, expected) in [(false, 40), (true, 234)] {
+            let c = border_color(light);
+            assert_eq!(c >> 24, 0);
+            for shift in [0, 8, 16] {
+                assert_eq!(channel(c, shift), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn live_tooltip_has_no_own_border_but_previews_do() {
+        let mut fonts = Fonts::load().unwrap();
+        let px = |pm: &Pixmap, x: u32, y: u32| {
+            let i = ((y * pm.width() + x) * 4) as usize;
+            pm.data()[i..i + 3].to_vec()
+        };
+        let live = image(&mut fonts, "Claude · %82", 1.0, false, false).unwrap();
+        let preview = image(&mut fonts, "Claude · %82", 1.0, false, true).unwrap();
+        assert_eq!(px(&live, 20, 0), DARK[..3]);
+        assert_ne!(px(&preview, 20, 0), DARK[..3]);
     }
 
     #[test]

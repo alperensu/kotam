@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod coalesce;
 mod fetch;
 mod i18n;
 mod io;
@@ -413,6 +414,8 @@ struct App {
     notice_timer: usize,
     pending_notices: VecDeque<String>,
     closed_on_tray: Option<Instant>,
+    /// A panel event changed something; one redraw follows when the queue is drained.
+    redraw_pending: bool,
 }
 struct Source {
     id: u64,
@@ -616,6 +619,7 @@ impl App {
         }
     }
     fn shell_event(&mut self, event: usize, value: isize) {
+        let (event, value) = widget::latest(event, value);
         widget::dequeued(event);
         if let Some(index) = SHELL_CHANGES.iter().position(|&code| code == event) {
             if self.shell_debounce[index].request(Instant::now()) {
@@ -696,6 +700,7 @@ impl App {
         chosen
     }
     fn redraw(&mut self) {
+        self.redraw_pending = false;
         self.snapshot.app_notes = app_notes(
             self.config.bildirimler,
             &self.config.warnings,
@@ -1204,7 +1209,7 @@ impl App {
         if let Some(w) = &mut self.widget {
             let _ = w.hover(&mut self.fonts, None);
         }
-        match Panel::open() {
+        match Panel::open(cursor()) {
             Ok(mut p) => {
                 if p.redraw(&mut self.fonts, &self.snapshot, &self.history, self.busy)
                     .is_ok()
@@ -1225,7 +1230,14 @@ impl App {
             Err(_) => self.io.log("Panel açılamadı"),
         }
     }
+    /// Draws the panel once for everything the drained event queue changed.
+    fn flush_redraw(&mut self) {
+        if std::mem::take(&mut self.redraw_pending) {
+            self.redraw();
+        }
+    }
     fn panel_event(&mut self, code: usize, value: isize) {
+        let (code, value) = panel::latest(code, value);
         let Some(p) = &mut self.panel else { return };
         match code {
             panel::CLOSE | panel::FOCUS_LOST | panel::ESCAPE
@@ -1246,7 +1258,7 @@ impl App {
                 if p.poll_outside_click() {
                     self.close_panel("dış tıklama", true);
                 } else if p.sync_foreground() {
-                    self.redraw();
+                    self.redraw_pending = true;
                 }
             }
             panel::REFRESH if !p.closing() => match p.button_hit(value, self.busy) {
@@ -1271,27 +1283,27 @@ impl App {
                 }
                 None => {
                     if p.click_card(value, &self.snapshot) {
-                        self.redraw();
+                        self.redraw_pending = true;
                     }
                 }
             },
             panel::KEY if !p.closing() => {
                 if p.key(value, &self.snapshot) {
-                    self.redraw();
+                    self.redraw_pending = true;
                 }
             }
             panel::EXPAND if p.hwnd.0 as isize == value && !p.closing() => {
                 p.animation_step();
-                self.redraw();
+                self.redraw_pending = true;
             }
             panel::ACTIVATION if p.hwnd.0 as isize == value && !p.closing() => {
                 if p.sync_foreground() {
-                    self.redraw();
+                    self.redraw_pending = true;
                 }
             }
             panel::SCROLL if !p.closing() => {
                 p.scroll = (p.scroll - value as f32 / 120.0 * 48.0).clamp(0.0, p.max_scroll);
-                self.redraw();
+                self.redraw_pending = true;
             }
             panel::HOVER | panel::UNHOVER if !p.closing() => {
                 if p.set_hover(
@@ -1299,7 +1311,7 @@ impl App {
                     (code == panel::HOVER).then_some(value),
                     self.busy,
                 ) {
-                    self.redraw();
+                    self.redraw_pending = true;
                 }
             }
             panel::FADE if p.hwnd.0 as isize == value && p.fade() => {
@@ -1475,6 +1487,7 @@ fn run() -> Result<()> {
         notice_timer: 0,
         pending_notices: VecDeque::new(),
         closed_on_tray: None,
+        redraw_pending: false,
     };
     app.sync_icons();
     app.refresh();
@@ -1514,6 +1527,7 @@ fn run() -> Result<()> {
                 }
             }
         }
+        app.flush_redraw();
         app.flush_shell_changes();
         match msg.message {
             WAKE if msg.hwnd == app.observer.0 => {}
@@ -1667,7 +1681,9 @@ fn debug_args(args: &[std::ffi::OsString]) -> Result<DebugArgs> {
         expand: None,
     };
     let mut rest = args[2..].iter();
-    while let Some(flag) = rest.next().and_then(text) {
+    while let Some(raw) = rest.next() {
+        // A non-UTF-8 argument is an error, never a silent end of the options.
+        let flag = text(raw).ok_or_else(|| anyhow::anyhow!("{DEBUG_USAGE}"))?;
         let mut value = || rest.next().and_then(text);
         match flag.as_str() {
             "--acik" => parsed.light = true,
@@ -1680,7 +1696,7 @@ fn debug_args(args: &[std::ffi::OsString]) -> Result<DebugArgs> {
             "--genislet" if mode == "--panel-png" => {
                 parsed.expand = Some(
                     value()
-                        .filter(|k| !k.is_empty())
+                        .filter(|k| !k.is_empty() && k.len() <= 128)
                         .ok_or_else(|| anyhow::anyhow!("{DEBUG_USAGE}"))?,
                 );
             }
@@ -1833,6 +1849,41 @@ mod tests {
             .is_err()
         );
         assert!(debug_args(&args(&["--panel-png", "p.png"])).is_err());
+        // The expanded-card key is at most 128 bytes.
+        let long = "x".repeat(129);
+        assert!(
+            debug_args(&args(&[
+                "--panel-png",
+                "p.png",
+                "--ornek",
+                "o.json",
+                "--genislet",
+                &long
+            ]))
+            .is_err()
+        );
+        let max = "x".repeat(128);
+        assert!(
+            debug_args(&args(&[
+                "--panel-png",
+                "p.png",
+                "--ornek",
+                "o.json",
+                "--genislet",
+                &max
+            ]))
+            .is_ok()
+        );
+        // A non-UTF-8 argument fails instead of ending option parsing silently.
+        use std::os::windows::ffi::OsStringExt;
+        let bad = std::ffi::OsString::from_wide(&[0xD800]);
+        let mut with_bad = args(&["--panel-png", "p.png", "--ornek", "o.json"]);
+        with_bad.push(bad.clone());
+        with_bad.push("--bilinmeyen".into());
+        assert!(debug_args(&with_bad).is_err());
+        let mut bad_value = args(&["--panel-png", "p.png", "--ornek"]);
+        bad_value.push(bad);
+        assert!(debug_args(&bad_value).is_err());
         assert!(
             debug_args(&args(&[
                 "--panel-png",

@@ -371,6 +371,8 @@ const INNER_W: f32 = 304.0;
 const INNER_R: f32 = 332.0;
 /// Card expand/collapse transition (DESIGN: 200 ms Fluent curve).
 pub const REVEAL_MS: f32 = 200.0;
+/// Most lines one warning may take in an expanded card.
+const WARNING_LINES: usize = 3;
 
 struct Draw<'a> {
     fonts: &'a mut Fonts,
@@ -516,7 +518,20 @@ impl<'a> Draw<'a> {
     fn fit(&mut self, s: &str, px: f32, weight: f32, max: f32) -> String {
         self.fonts.fit(s, px, weight, max)
     }
-    fn wrap(&mut self, s: &str, x: f32, mut y: f32, width: f32, color: Rgba) -> f32 {
+    fn wrap(&mut self, s: &str, x: f32, y: f32, width: f32, color: Rgba) -> f32 {
+        self.wrap_max(s, x, y, width, color, usize::MAX)
+    }
+    /// Word-wraps `s`; text beyond `max_lines` lines is cut with an ellipsis.
+    fn wrap_max(
+        &mut self,
+        s: &str,
+        x: f32,
+        mut y: f32,
+        width: f32,
+        color: Rgba,
+        max_lines: usize,
+    ) -> f32 {
+        let mut lines: Vec<String> = Vec::new();
         let mut line = String::new();
         for word in s.split_whitespace() {
             let next = if line.is_empty() {
@@ -525,9 +540,7 @@ impl<'a> Draw<'a> {
                 format!("{line} {word}")
             };
             if self.fonts.width(&next, 12.0, 400.0) > width && !line.is_empty() {
-                self.text(&line, x, y, 12.0, 400.0, color);
-                y += 16.0;
-                line.clear();
+                lines.push(std::mem::take(&mut line));
             }
             if !line.is_empty() {
                 line.push(' ');
@@ -536,15 +549,23 @@ impl<'a> Draw<'a> {
                 line.push(c);
                 if self.fonts.width(&line, 12.0, 400.0) > width {
                     line.pop();
-                    self.text(&line, x, y, 12.0, 400.0, color);
-                    y += 16.0;
-                    line.clear();
+                    lines.push(std::mem::take(&mut line));
                     line.push(c);
                 }
             }
         }
         if !line.is_empty() {
-            self.text(&line, x, y, 12.0, 400.0, color);
+            lines.push(line);
+        }
+        if lines.len() > max_lines {
+            lines.truncate(max_lines);
+            if let Some(last) = lines.pop() {
+                let cut = self.fit(&format!("{last}…"), 12.0, 400.0, width);
+                lines.push(cut);
+            }
+        }
+        for line in &lines {
+            self.text(line, x, y, 12.0, 400.0, color);
             y += 16.0;
         }
         y
@@ -715,12 +736,15 @@ impl<'a> Draw<'a> {
         let mut y = top;
         let mut any = false;
         macro_rules! note {
-            ($text:expr, $color:expr) => {{
+            ($text:expr, $color:expr) => {
+                note!($text, $color, usize::MAX)
+            };
+            ($text:expr, $color:expr, $lines:expr) => {{
                 if any {
                     y += 4.0;
                 }
                 any = true;
-                y = self.wrap(&$text, INNER_X, y, INNER_W, $color);
+                y = self.wrap_max(&$text, INNER_X, y, INNER_W, $color, $lines);
             }};
         }
         for w in p.windows.iter().filter(|w| !w.extra()) {
@@ -786,7 +810,7 @@ impl<'a> Draw<'a> {
             } else {
                 tertiary
             };
-            note!(i18n::warning(warning), color);
+            note!(i18n::warning(warning), color, WARNING_LINES);
         }
         if let Some(age) = p
             .observed
@@ -811,13 +835,9 @@ impl<'a> Draw<'a> {
     }
     /// How much of a card's detail is revealed: 0 collapsed .. 1 expanded.
     fn reveal(&self, key: &str) -> f32 {
-        let t = self.style.progress.clamp(0.0, 1.0);
-        if self.style.expanded == Some(key) {
-            t
-        } else if self.style.closing == Some(key) {
-            1.0 - t
-        } else {
-            0.0
+        match self.style.reveals.iter().find(|(k, _)| *k == key) {
+            Some(&(_, k)) => k.clamp(0.0, 1.0),
+            None => f32::from(u8::from(self.style.expanded == Some(key))),
         }
     }
     /// One subscription card starting at `top`; returns the card's bottom edge.
@@ -1068,10 +1088,10 @@ pub struct PanelStyle<'a> {
     pub hover_card: Option<usize>,
     /// Index of the keyboard-focused card (2 px focus ring).
     pub focus: Option<usize>,
-    /// Pool key of the expanded card, and of the one collapsing, while `progress` runs 0..1.
+    /// Pool key of the expanded card (a card not listed in `reveals` is fully open).
     pub expanded: Option<&'a str>,
-    pub closing: Option<&'a str>,
-    pub progress: f32,
+    /// Cards in transition: pool key and how much of the detail is shown (0..1).
+    pub reveals: &'a [(&'a str, f32)],
 }
 impl PanelStyle<'_> {
     pub fn preview(theme: Theme) -> Self {
@@ -1083,8 +1103,7 @@ impl PanelStyle<'_> {
             hover_card: None,
             focus: None,
             expanded: None,
-            closing: None,
-            progress: 1.0,
+            reveals: &[],
         }
     }
 }
@@ -1492,7 +1511,7 @@ mod tests {
             1.0,
             PanelStyle {
                 expanded: Some("codex"),
-                progress: 0.5,
+                reveals: &[("codex", 0.5)],
                 ..base
             },
         );
@@ -1502,19 +1521,44 @@ mod tests {
             height(&open.cards, 1),
         );
         assert!(a < b && b < c, "{a} {b} {c}");
-        // A closing card shrinks as progress grows.
+        // A closing card is just a card whose reveal level is falling.
         let closing = panel_for(
             &mut fonts,
             &s,
             now,
             1.0,
             PanelStyle {
-                closing: Some("codex"),
-                progress: 0.5,
+                reveals: &[("codex", 0.5)],
                 ..base
             },
         );
         assert_eq!(height(&closing.cards, 1), b);
+    }
+    #[test]
+    fn long_unknown_warning_takes_at_most_three_lines_in_an_expanded_card() {
+        let mut fonts = Fonts::load().unwrap();
+        let now: Time = "2026-12-19T20:00:00Z".parse().unwrap();
+        let mut s = five_pools(now);
+        let style = PanelStyle {
+            expanded: Some("codex"),
+            ..PanelStyle::preview(Theme::new(false, &[]))
+        };
+        let height = |s: &Snapshot, fonts: &mut Fonts| {
+            let c = panel_for(fonts, s, now, 1.0, style).cards;
+            c[1].1 - c[1].0
+        };
+        s.pools[1].warnings = vec!["first warning".into(), "short text".into()];
+        let short = height(&s, &mut fonts);
+        s.pools[1].warnings = vec!["first warning".into(), "word ".repeat(40).trim().to_owned()];
+        let three = height(&s, &mut fonts);
+        s.pools[1].warnings = vec![
+            "first warning".into(),
+            "wordy text ".repeat(300).trim().to_owned(),
+        ];
+        let huge = height(&s, &mut fonts);
+        assert!(three > short);
+        // However long the text, the second warning keeps to three lines.
+        assert!(huge - short <= 3.0 * 16.0 + 0.5, "{short} {three} {huge}");
     }
     #[test]
     fn panel_scales_with_dpi_and_hides_details_when_collapsed() {
